@@ -213,9 +213,7 @@ func (v *view) dnsSection() {
 
 func (v *view) saveDNS() {
 	servers := strings.FieldsFunc(v.dns, func(r rune) bool { return r == ',' || r == ' ' || r == ';' })
-	cfg := v.s.Config.Clone()
-	cfg.DNSServers = servers
-	v.do(ipc.Command{Op: ipc.OpConfigure, Settings: &cfg.Settings}, func(err string) {
+	v.configureThen(func(c *config.Settings) { c.DNSServers = servers }, func(err string) {
 		if v.dnsErr = err; err == "" {
 			v.dns = strings.Join(v.s.DNSServers, ", ")
 		}

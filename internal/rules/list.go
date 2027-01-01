@@ -102,9 +102,10 @@ func ParseSites(text string) (List, error) {
 	for _, line := range strings.Split(text, "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ';' }) {
+			part = strings.ReplaceAll(part, "\t", " ")
 			fields := strings.Fields(part)
-			if strings.Contains(part, "@") { // "SITE @APP" is one rule
-				fields = []string{part}
+			if strings.Contains(part, " @") || strings.HasPrefix(strings.TrimLeft(part, " !"), "@") {
+				fields = []string{part} // "SITE @APP" is one rule
 			}
 			for _, f := range fields {
 				r, err := ParseRule(f)
@@ -175,10 +176,10 @@ func (l List) Normalize() (List, error) {
 	return out, nil
 }
 
-// Groups returns the names of the list's groups, sorted.
+// Groups returns the names of the list's groups, sorted. Case does not matter.
 func (l List) Groups() (out []string) {
 	for _, r := range l {
-		if r.Group != "" && !slices.Contains(out, r.Group) {
+		if r.Group != "" && !slices.ContainsFunc(out, func(g string) bool { return strings.EqualFold(g, r.Group) }) {
 			out = append(out, r.Group)
 		}
 	}

@@ -361,7 +361,7 @@ func (v *view) ruleTable() {
 			for _, g := range list.Groups() {
 				var all, members rules.List // the search only hides rules
 				for _, r := range list {
-					if r.Group != g {
+					if !strings.EqualFold(r.Group, g) {
 						continue
 					}
 					if all = append(all, r); match(r) {

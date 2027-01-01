@@ -11,7 +11,8 @@ import (
 // Request is a connection on behalf of a program that does not use the proxy.
 type Request struct {
 	Network string // tcp or udp
-	Host    string // what the rules are applied to
+	// Host returns what the rules are applied to. See Recheck.
+	Host    func() string
 	Address string // where to connect, "ip:port"
 	App     rules.App
 	Forced  bool // around the exit node, whatever the rules
@@ -23,12 +24,13 @@ type Request struct {
 // the rules change to the other way.
 func (s *Server) Connect(ctx context.Context, r Request) (net.Conn, error) {
 	app := func() rules.App { return r.App }
-	d := s.decide(r.Host, app, r.Forced)
+	host := r.Host()
+	d := s.decide(host, app, r.Forced)
 	_, port, err := net.SplitHostPort(r.Address)
 	if err != nil {
 		return nil, err
 	}
-	rec := s.History.Add(r.Network, r.Host, port, d, app)
+	rec := s.History.Add(r.Network, host, port, d, app)
 	dial := s.System
 	if d.Bypass {
 		if dial = s.Bypass; r.Bypass != nil {
@@ -44,7 +46,7 @@ func (s *Server) Connect(ctx context.Context, r Request) (net.Conn, error) {
 	x := &session{host: r.Host, app: app, forced: r.Forced, bypass: d.Bypass, close: func() { c.Close() }}
 	c.untrack = func() { s.untrack(x) }
 	s.track(x)
-	if s.decide(r.Host, app, r.Forced).Bypass != d.Bypass { // changed meanwhile
+	if s.outdated(x) { // changed meanwhile
 		c.Close()
 		return nil, net.ErrClosed
 	}

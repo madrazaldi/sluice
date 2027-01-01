@@ -71,13 +71,18 @@ func (s *session) exchange(ctx context.Context, network string, query []byte) ([
 }
 
 func (s *session) learn(name string, ips []netip.Addr) {
+	added := false
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, ip := range ips {
 		ip = ip.Unmap()
+		added = added || !slices.Contains(s.names[ip], name)
 		// A new slice, because host reads the old one without the lock.
 		names := slices.DeleteFunc(slices.Clone(s.names[ip]), func(n string) bool { return n == name })
 		s.names[ip] = append(names, name)
+	}
+	s.mu.Unlock()
+	if added {
+		s.app.proxy.Recheck()
 	}
 }
 
@@ -92,7 +97,7 @@ func (s *session) dial(ctx context.Context, network string, addr netip.AddrPort)
 		return nil, errLocal
 	}
 	return s.app.proxy.Connect(ctx, proxy.Request{
-		Network: network, Host: s.host(ip), Address: netip.AddrPortFrom(ip, addr.Port()).String(), App: s.who, Forced: !s.follow,
+		Network: network, Host: func() string { return s.host(ip) }, Address: netip.AddrPortFrom(ip, addr.Port()).String(), App: s.who, Forced: !s.follow,
 		Bypass: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return s.app.bypass.DialAddr(ctx, network, addr)
 		},

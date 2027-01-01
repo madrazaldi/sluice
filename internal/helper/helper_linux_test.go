@@ -224,6 +224,24 @@ func TestInside(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// What sluice was connecting to before must not go around the exit node
+	// either, when its packets are sent again.
+	early := make(chan error, 1)
+	go func() {
+		c, err := net.DialTimeout("tcp", far+":80", 4*time.Second)
+		if err == nil {
+			c.Close()
+		}
+		early <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	set(rules.Exclude, nil, rules.Rule{Site: "198.51.100.0/24"})
+	if err := <-early; err == nil {
+		t.Error("an earlier connection of sluice went around the exit node")
+	}
+	c.Set(nil)
+	time.Sleep(300 * time.Millisecond)
+
 	app := rules.Rule{App: dir + "/listed"}
 	check("without a policy", blocked, blocked)
 	set(rules.Exclude, nil, app)
@@ -326,6 +344,36 @@ func TestPolicy(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s %v: %d; want %d", c.mode, c.list, got, c.want)
 		}
+	}
+}
+
+func TestCloseSockets(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	udp, err := net.Dial("udp", "192.0.2.1:9") // sends nothing
+	if err != nil {
+		t.Skip(err)
+	}
+	defer udp.Close()
+	if err := closeSockets(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udp.Write([]byte("x")); err == nil {
+		t.Error("a connection to another computer survived")
+	}
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := closeSockets(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Errorf("a local connection was closed: %v", err)
 	}
 }
 

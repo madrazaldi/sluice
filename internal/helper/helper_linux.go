@@ -116,10 +116,10 @@ func (s *server) handle(c *net.UnixConn) error {
 	}
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var p Policy
-	if err := json.NewDecoder(io.LimitReader(c, 1<<20)).Decode(&p); err != nil {
+	dec := json.NewDecoder(io.LimitReader(c, 1<<20))
+	if err := dec.Decode(&p); err != nil {
 		return fmt.Errorf("reading the policy: %w", err)
 	}
-	c.SetReadDeadline(time.Time{})
 	x, err := s.newSession(cred, &p)
 	if err != nil {
 		return err
@@ -133,6 +133,19 @@ func (s *server) handle(c *net.UnixConn) error {
 		delete(s.users, cred.Uid)
 		s.mu.Unlock()
 	}()
+	// The client closes the sockets that it opened before it was exempt, and
+	// only then are packets marked.
+	if err := x.exempt(); err != nil {
+		return err
+	}
+	if err := json.NewEncoder(c).Encode(reply{}); err != nil {
+		return nil
+	}
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := dec.Decode(&ready{}); err != nil {
+		return fmt.Errorf("waiting for the client: %w", err)
+	}
+	c.SetReadDeadline(time.Time{})
 	if err := x.apply(); err != nil {
 		return err
 	}
@@ -260,18 +273,75 @@ func (x *session) exempt() error {
 	if !strings.HasPrefix(g, x.slice+"/") {
 		return nil // the packet rules do not apply to it
 	}
+	if !safeGroup.MatchString(g) {
+		return fmt.Errorf("sluice runs in a control group with an unusual name: %q", g)
+	}
 	if strings.HasSuffix(g, "/"+selfGroup) {
 		x.groups[g] = true
 		return nil
-	}
-	if !safeGroup.MatchString(g) {
-		return fmt.Errorf("sluice runs in a control group with an unusual name: %q", g)
 	}
 	to := strings.TrimSuffix(g, "/"+proc.Cgroup) + "/" + selfGroup
 	if err := x.group(to); err != nil {
 		return err
 	}
 	return move(x.self, to)
+}
+
+// closeSockets ends this process's connections to other computers, including
+// those being made, except for those tied to an interface. It works on the
+// sockets themselves, because many parts of the program, and its libraries,
+// open some.
+func closeSockets() error {
+	for i := range 2 {
+		if i > 0 {
+			// A socket may have been opened but not been connecting yet.
+			time.Sleep(50 * time.Millisecond)
+		}
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			return err
+		}
+		for _, e := range fds {
+			if fd, err := strconv.Atoi(e.Name()); err == nil && remote(fd) {
+				unix.Shutdown(fd, unix.SHUT_RDWR)
+			}
+		}
+	}
+	return nil
+}
+
+// remote reports whether fd is a socket that is, or may soon be, connected to
+// another computer the way the system routes it.
+func remote(fd int) bool {
+	local, err := unix.Getsockname(fd)
+	if err != nil || loopback(local) {
+		return false // also if it is not a socket
+	}
+	switch local.(type) {
+	case *unix.SockaddrInet4, *unix.SockaddrInet6:
+	default:
+		return false
+	}
+	if dev, _ := unix.GetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE); dev != "" {
+		return false
+	}
+	peer, err := unix.Getpeername(fd)
+	if err == nil {
+		return !loopback(peer)
+	}
+	listening, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+	kind, kerr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	return err == nil && kerr == nil && listening == 0 && kind == unix.SOCK_STREAM
+}
+
+func loopback(a unix.Sockaddr) bool {
+	switch a := a.(type) {
+	case *unix.SockaddrInet4:
+		return netip.AddrFrom4(a.Addr).IsLoopback()
+	case *unix.SockaddrInet6:
+		return netip.AddrFrom16(a.Addr).Unmap().IsLoopback()
+	}
+	return false
 }
 
 // apply puts every listed program in a group and updates the packet rules.

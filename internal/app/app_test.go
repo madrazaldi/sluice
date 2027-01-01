@@ -17,6 +17,7 @@ import (
 	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/helper"
 	"github.com/madrazaldi/sluice/internal/ipc"
+	"github.com/madrazaldi/sluice/internal/proxy"
 	"github.com/madrazaldi/sluice/internal/rules"
 	"github.com/madrazaldi/sluice/internal/sandbox"
 	"github.com/madrazaldi/sluice/internal/sysproxy"
@@ -597,5 +598,43 @@ func TestSandboxSharedAddress(t *testing.T) {
 			}
 		}
 		stop()
+	}
+}
+
+// A connection to an address must end when it may be meant for the exit node,
+// because of another site there or of a changed rule.
+func TestSandboxRecheck(t *testing.T) {
+	a, ft, _, c, stop := start(t, func(c *config.Config) {
+		c.Exclude = rules.List{{Site: "a.example"}, {Site: "b.example"}}
+	})
+	defer stop()
+	ft.set(active)
+	a.apply()
+	ip := netip.MustParseAddr("203.0.113.9")
+	for _, change := range []func(*session){
+		func(s *session) { s.learn("other.example", []netip.Addr{ip}) },
+		func(*session) {
+			if _, err := c.Do(ipc.Command{Op: ipc.OpRemove, Mode: rules.Exclude, Rules: rules.List{{Site: "a.example"}}}); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		s := &session{app: a, who: rules.App{Paths: []string{"/bin/x"}}, follow: true, names: map[netip.Addr][]string{}}
+		s.learn("a.example", []netip.Addr{ip})
+		s.learn("b.example", []netip.Addr{ip})
+		up, far := net.Pipe()
+		conn, err := a.proxy.Connect(t.Context(), proxy.Request{
+			Network: "udp", Host: func() string { return s.host(ip) }, Address: "203.0.113.9:443", App: s.who,
+			Bypass: func(context.Context, string, string) (net.Conn, error) { return up, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(s)
+		far.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := far.Read(make([]byte, 1)); err != io.EOF {
+			t.Errorf("still open: %v", err)
+		}
+		conn.Close()
 	}
 }

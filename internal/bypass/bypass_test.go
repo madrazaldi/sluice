@@ -451,6 +451,21 @@ func TestDNSFallback(t *testing.T) {
 	}
 }
 
+func TestSilentDNS(t *testing.T) {
+	d := tied(anyServer[0].addr)
+	d.res.dial = (&stubDNS{delay: time.Minute}).dial
+	d.SetDNS(nil, true)
+	d.system = func(ctx context.Context, _ string, _ []byte) ([]byte, error) { return []byte("x"), ctx.Err() }
+	q, _ := (&dnsmessage.Message{Questions: []dnsmessage.Question{{
+		Name: dnsmessage.MustNewName("a.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+	}}}).Pack()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := d.Exchange(ctx, "udp", q); err != nil || !d.DNSFellBack() {
+		t.Errorf("fell back: %v, %v", d.DNSFellBack(), err)
+	}
+}
+
 func TestExchangeFailsOver(t *testing.T) {
 	stub := &stubDNS{}
 	first := netip.MustParseAddrPort("192.0.2.1:53")

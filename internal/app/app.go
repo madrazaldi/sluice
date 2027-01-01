@@ -80,7 +80,6 @@ type App struct {
 	proxy  *proxy.Server
 	sys    systemProxy
 	helper rootHelper
-	helped bool // the helper was in use; only reconcile uses this
 	quit   context.CancelFunc
 
 	proxyLn net.Listener
@@ -422,11 +421,6 @@ func (a *App) reconcile() {
 			log.Printf("helper: %v", err)
 		} else {
 			h.Active = true
-			if !a.helped {
-				// The helper exempts only what sluice opens from now on.
-				a.helped = true
-				a.proxy.CloseAll(false)
-			}
 		}
 	}
 	problem := ""

@@ -59,7 +59,7 @@ type Server struct {
 
 // session is one proxied byte stream, or an HTTP client's connection.
 type session struct {
-	host   string
+	host   func() string
 	app    func() rules.App
 	forced bool
 	bypass bool
@@ -70,8 +70,18 @@ type session struct {
 // would now be routed differently are closed, so that clients reconnect.
 func (s *Server) SetRules(r *rules.Set) {
 	s.rules.Store(r)
-	s.closeSessions(func(x *session) bool { return s.decide(x.host, x.app, x.forced).Bypass != x.bypass })
+	s.Recheck()
 }
+
+// Recheck closes the streams that would now be routed differently. Call it when
+// the Host of a Request may have changed.
+func (s *Server) Recheck() { s.closeSessions(s.outdated) }
+
+func (s *Server) outdated(x *session) bool {
+	return s.decide(x.host(), x.app, x.forced).Bypass != x.bypass
+}
+
+func fixed(host string) func() string { return func() string { return host } }
 
 // CloseAll closes all streams that do, or do not, bypass the exit node. They are
 // stale after the network, or the exit node, has changed.
@@ -329,7 +339,7 @@ func (s *Server) trackRequest(parent context.Context, host string, app func() ru
 	for {
 		d = s.decide(host, app, forced)
 		ctx, cancel := context.WithCancel(parent)
-		untrack := s.track(&session{host, app, forced, d.Bypass, cancel})
+		untrack := s.track(&session{fixed(host), app, forced, d.Bypass, cancel})
 		done = func() { untrack(); cancel() }
 		// The rules may have changed between deciding and tracking.
 		if s.decide(host, app, forced).Bypass == d.Bypass {
@@ -370,7 +380,7 @@ func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request, app func()
 	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
 	}
-	s.splice(&peekedConn{c, rw.Reader}, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass}, rec)
+	s.splice(&peekedConn{c, rw.Reader}, up, &session{host: fixed(host), app: app, forced: forced, bypass: d.Bypass}, rec)
 }
 
 // splice copies in both directions until both sides are done.
@@ -378,7 +388,7 @@ func (s *Server) splice(client, up net.Conn, x *session, rec *record) {
 	x.close = func() { client.Close(); up.Close() }
 	defer s.track(x)()
 	// The rules may have changed between deciding and tracking.
-	if s.decide(x.host, x.app, x.forced).Bypass != x.bypass {
+	if s.outdated(x) {
 		return
 	}
 	var wg sync.WaitGroup
@@ -467,7 +477,7 @@ func (s *Server) serveSOCKS(c *peekedConn) {
 	if reply(socksOK) != nil {
 		return
 	}
-	s.splice(c, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass}, rec)
+	s.splice(c, up, &session{host: fixed(host), app: app, forced: forced, bypass: d.Bypass}, rec)
 }
 
 func readBytes(r io.Reader) ([]byte, error) {

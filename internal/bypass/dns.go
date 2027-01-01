@@ -256,7 +256,13 @@ func (d *Dialer) Exchange(ctx context.Context, network string, query []byte) ([]
 		m.Response, m.RecursionAvailable, m.Additionals = true, true, nil
 		return m.Pack()
 	}
-	b, resp, err := d.res.exchange(ctx, network, query, d.dnsServers(l))
+	// Silent servers must leave time for the fallback.
+	first, cancel := ctx, context.CancelFunc(func() {})
+	if t, ok := ctx.Deadline(); ok {
+		first, cancel = context.WithTimeout(ctx, time.Until(t)/2)
+	}
+	defer cancel()
+	b, resp, err := d.res.exchange(first, network, query, d.dnsServers(l))
 	if err == nil && (resp.RCode == dnsmessage.RCodeSuccess || resp.RCode == dnsmessage.RCodeNameError) {
 		d.setFellBack(false)
 		return b, nil

@@ -10,7 +10,6 @@
 package helper
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,6 +76,9 @@ type reply struct {
 	Error string `json:"error,omitempty"`
 }
 
+// ready is what the client sends once its old sockets are closed.
+type ready struct{}
+
 // Client is the main process's side.
 type Client struct {
 	Path string
@@ -85,6 +87,8 @@ type Client struct {
 	conn net.Conn
 	cur  *Policy
 	lost func()
+	// swept is set once the sockets from before the exemption are closed.
+	swept bool
 }
 
 // Available reports whether the helper is installed and running.
@@ -114,14 +118,26 @@ func (c *Client) Set(p *Policy) error {
 		return err
 	}
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	var r reply
-	err = json.NewEncoder(conn).Encode(p)
-	br := bufio.NewReader(conn)
-	if err == nil {
-		err = json.NewDecoder(br).Decode(&r)
+	dec := json.NewDecoder(conn)
+	send := func(v any) error {
+		if err := json.NewEncoder(conn).Encode(v); err != nil {
+			return err
+		}
+		var r reply
+		if err := dec.Decode(&r); err != nil {
+			return err
+		}
+		if r.Error != "" {
+			return errors.New(r.Error)
+		}
+		return nil
 	}
-	if err == nil && r.Error != "" {
-		err = errors.New(r.Error)
+	if err = send(p); err == nil && !c.swept {
+		err = closeSockets()
+		c.swept = err == nil
+	}
+	if err == nil {
+		err = send(ready{})
 	}
 	if err != nil {
 		conn.Close()

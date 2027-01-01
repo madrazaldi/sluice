@@ -365,6 +365,15 @@ func TestListFormats(t *testing.T) {
 	if g := (List{{Site: "a.com", Group: "Work"}, {Site: "b.com", Group: "work"}}).Groups(); len(g) != 1 {
 		t.Errorf("groups: %v", g)
 	}
+	for text, want := range map[string]Rule{
+		"!@/opt/My\u00a0App/x":     {App: "/opt/My\u00a0App/x", Except: true},
+		"! a.com \t@/opt/A b @c/x": {Site: "a.com", App: "/opt/A b @c/x", Except: true},
+		"  @/opt/My App/x":         {App: "/opt/My App/x"},
+	} {
+		if got, err := ParseSites(text); err != nil || len(got) != 1 || got[0] != want {
+			t.Errorf("ParseSites(%q) = %+v, %v", text, got, err)
+		}
+	}
 	got, err = ParseSites("a.com\u00a0@firefox, b.com\n@/Applications/My App.app")
 	if err != nil || len(got) != 3 || got[0] != (Rule{Site: "a.com", App: "firefox"}) || got[2].App != "/Applications/My App.app" {
 		t.Errorf("ParseSites with apps: %+v, %v", got, err)

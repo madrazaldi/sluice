@@ -464,6 +464,15 @@ func TestSilentDNS(t *testing.T) {
 	if _, err := d.Exchange(ctx, "udp", q); err != nil || !d.DNSFellBack() {
 		t.Errorf("fell back: %v, %v", d.DNSFellBack(), err)
 	}
+
+	// Switching the fallback off also counts for queries that are on their way.
+	time.AfterFunc(100*time.Millisecond, func() { d.SetDNS(nil, false) })
+	d.system = func(context.Context, string, []byte) ([]byte, error) { t.Error("asked the system"); return nil, nil }
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := d.Exchange(ctx, "udp", q); err == nil {
+		t.Error("want an error")
+	}
 }
 
 func TestExchangeFailsOver(t *testing.T) {

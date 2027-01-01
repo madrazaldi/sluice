@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -94,6 +95,10 @@ func ParseRule(text string) (Rule, error) {
 	return r.Normalize()
 }
 
+// beforeApp matches where the app of a rule starts, up to its "@". Paths of apps
+// may contain any kind of space themselves.
+var beforeApp = regexp.MustCompile(`(^|[\s\pZ!])@`)
+
 // ParseSites reads any number of sites separated by spaces, commas, semicolons
 // or newlines. Other rules must be separated by commas, semicolons or newlines.
 // "#" starts a comment. Either all rules are valid or none is returned.
@@ -102,15 +107,9 @@ func ParseSites(text string) (List, error) {
 	for _, line := range strings.Split(text, "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ';' }) {
-			part = strings.Map(func(r rune) rune {
-				if unicode.IsSpace(r) {
-					return ' '
-				}
-				return r
-			}, part)
 			fields := strings.Fields(part)
-			if strings.Contains(part, " @") || strings.HasPrefix(strings.TrimLeft(part, " !"), "@") {
-				fields = []string{part} // "SITE @APP" is one rule
+			if m := beforeApp.FindStringIndex(part); m != nil { // "SITE @APP" is one rule
+				fields = []string{strings.TrimSpace(part[:m[1]-1]) + " " + part[m[1]-1:]}
 			}
 			for _, f := range fields {
 				r, err := ParseRule(f)

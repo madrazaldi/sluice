@@ -270,6 +270,9 @@ func (d *Dialer) Exchange(ctx context.Context, network string, query []byte) ([]
 		d.setFellBack(false)
 		return b, nil
 	}
+	d.mu.Lock()
+	strict = d.strict // the user may have changed it meanwhile
+	d.mu.Unlock()
 	if strict || ctx.Err() != nil {
 		return b, err
 	}

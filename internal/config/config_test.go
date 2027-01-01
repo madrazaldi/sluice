@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/madrazaldi/sluice/internal/rules"
@@ -69,5 +70,20 @@ func TestCorruptConfigIsNotOverwritten(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path); string(b) != "{oops" {
 		t.Error("file changed")
+	}
+}
+
+func TestOpenNormalizesRules(t *testing.T) {
+	dir := t.TempDir()
+	saved := `{"mode":"exclude","exclude":{"sites":["www.example.com","example.com","=www.example.org"]}}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := s.Get().Exclude.Sites, []string{"example.com", "=www.example.org"}; !slices.Equal(got, want) {
+		t.Errorf("sites = %q, want %q", got, want)
 	}
 }

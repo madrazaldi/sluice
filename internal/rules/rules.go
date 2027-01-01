@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
 // Mode selects how a List is interpreted.
@@ -77,7 +78,8 @@ type Set struct {
 //	192.0.2.1      an IP address
 //	192.0.2.0/24   an IP range
 //
-// A pasted URL is reduced to its host.
+// A pasted URL is reduced to its host. A leading "www." is dropped, because sites
+// load much of their content from other subdomains; "=www.example.com" keeps it.
 func NormalizeSite(in string) (string, error) {
 	s := strings.TrimSpace(in)
 	if s == "" {
@@ -133,6 +135,12 @@ func NormalizeSite(in string) (string, error) {
 	}
 	if prefix != "*." && !strings.Contains(host, ".") {
 		return "", fmt.Errorf("%q has no dot; to match a whole top-level domain use *.%s", in, host)
+	}
+	if rest, ok := strings.CutPrefix(host, "www."); ok && prefix == "" {
+		// Not for names like www.co.uk, where the rest is not one site.
+		if _, err := publicsuffix.EffectiveTLDPlusOne(rest); err == nil {
+			host = rest
+		}
 	}
 	return prefix + host, nil
 }

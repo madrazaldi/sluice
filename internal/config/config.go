@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/madrazaldi/sluice/internal/rules"
@@ -76,6 +77,24 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// normalize rewrites the rules of a valid config to their canonical form, which
+// may differ from what an earlier version or the user wrote to the file.
+func (c *Config) normalize() {
+	each := func(list []string, f func(string) (string, error)) []string {
+		out := []string{}
+		for _, r := range list {
+			if n, err := f(r); err == nil && !slices.Contains(out, n) {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	for _, l := range []*rules.List{&c.Include, &c.Exclude} {
+		l.Sites = each(l.Sites, rules.NormalizeSite)
+		l.Apps = each(l.Apps, rules.NormalizeApp)
+	}
+}
+
 // Store guards the config and its directory.
 type Store struct {
 	dir string
@@ -120,6 +139,7 @@ func Open(dir string) (*Store, error) {
 	if err := s.cfg.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", s.Path("config.json"), err)
 	}
+	s.cfg.normalize()
 	return s, nil
 }
 

@@ -48,7 +48,7 @@ Everything is also available from the command line; see `sluice help`.
 
 | Site rule | Matches |
 |---|---|
-| `example.com` | the domain and its subdomains |
+| `example.com` or `www.example.com` | the domain and its subdomains |
 | `*.example.com` | subdomains only |
 | `=example.com` | exactly this name |
 | `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32` | connections made to an IP address |

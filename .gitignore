@@ -1,0 +1,4 @@
+/dist/
+/sluice
+*.app/
+.DS_Store

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -50,7 +51,13 @@ func (f *fakeSys) get() string           { f.mu.Lock(); defer f.mu.Unlock(); ret
 
 func start(t *testing.T, edit func(*config.Config)) (*App, *fakeTunnel, *fakeSys, *ipc.Client, func()) {
 	t.Helper()
-	store, err := config.Open(t.TempDir())
+	// Not t.TempDir: macOS limits socket paths to 104 bytes.
+	dir, err := os.MkdirTemp("/tmp", "sluice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	store, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

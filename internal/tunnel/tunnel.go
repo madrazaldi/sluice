@@ -25,6 +25,7 @@ import (
 	"github.com/madrazaldi/sluice/internal/rules"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
@@ -66,6 +67,7 @@ const (
 	maxProbeErrors = 3
 	avoidFor       = 10 * time.Minute
 	loginInterval  = 30 * time.Second
+	homeTimeout    = 15 * time.Second
 )
 
 // Options configures a Tunnel.
@@ -95,6 +97,7 @@ type Tunnel struct {
 
 	// Owned by Run.
 	current    Exit
+	usedSel    Selection // that current was picked for
 	hardened   bool
 	exitsAt    time.Time
 	loginAt    time.Time
@@ -102,7 +105,8 @@ type Tunnel struct {
 	ipAt       time.Time
 	probeFails int
 	avoid      map[tailcfg.StableNodeID]time.Time
-	hint       tailcfg.StableNodeID
+	home       *position // of the nearest DERP region
+	homeSince  time.Time // when Run started looking for it
 }
 
 // New prepares a tunnel; Run starts it.
@@ -138,6 +142,7 @@ func debugLog(dir string) func(string, ...any) {
 	if os.Getenv("SLUICE_DEBUG") == "" {
 		return func(string, ...any) {}
 	}
+	os.MkdirAll(dir, 0o700)
 	f, err := os.OpenFile(filepath.Join(dir, "debug.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return log.Printf
@@ -273,12 +278,22 @@ func (t *Tunnel) step(ctx context.Context) {
 		t.setStatus(next)
 		return
 	}
-	exit, ok := pick(exits, sel, t.current.ID, t.hint, t.avoided())
+	keep := t.current.ID
+	if sel != t.usedSel {
+		keep = "" // "automatic" should mean nearest, not wherever we are
+	}
+	if sel.CityCode == "" && keep == "" && !t.findHome(ctx, st) {
+		next.Phase = Connecting
+		t.setStatus(next)
+		return
+	}
+	exit, ok := pick(exits, sel, keep, t.home, t.avoided())
 	if !ok {
 		next.Phase = NoExit
 		t.setStatus(next)
 		return
 	}
+	t.usedSel = sel
 	if exit.ID != t.current.ID {
 		if err := t.use(ctx, exit); err != nil {
 			next.Error = err.Error()
@@ -313,17 +328,34 @@ func (t *Tunnel) refreshExits(ctx context.Context) error {
 	}
 	t.exitsAt = time.Now()
 	exits := mullvadExits(st)
-	if n == 0 && len(exits) > 0 {
-		// Tailscale's suggestion is the nearest exit; good for "automatic".
-		if s, err := t.lc.SuggestExitNode(ctx); err == nil {
-			t.hint = s.ID
-		}
-	}
 	t.mu.Lock()
 	t.exits = exits
 	t.locations = locations(exits)
 	t.mu.Unlock()
 	return nil
+}
+
+// findHome locates the DERP region that Tailscale measured as the nearest. It
+// reports whether to go ahead, with or without a result: the measurement takes a
+// few seconds after startup, and may never succeed.
+func (t *Tunnel) findHome(ctx context.Context, st *ipnstate.Status) bool {
+	if t.home != nil {
+		return true
+	}
+	if t.homeSince.IsZero() {
+		t.homeSince = time.Now()
+	}
+	if st.Self != nil && st.Self.Relay != "" {
+		if dm, err := t.lc.CurrentDERPMap(ctx); err == nil && dm != nil {
+			for _, r := range dm.Regions {
+				if r.RegionCode == st.Self.Relay && (r.Latitude != 0 || r.Longitude != 0) {
+					t.home = &position{r.Latitude, r.Longitude}
+					return true
+				}
+			}
+		}
+	}
+	return time.Since(t.homeSince) > homeTimeout
 }
 
 func (t *Tunnel) avoided() map[tailcfg.StableNodeID]bool {

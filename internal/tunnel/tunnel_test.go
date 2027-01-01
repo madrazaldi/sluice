@@ -18,30 +18,35 @@ import (
 )
 
 func TestPick(t *testing.T) {
+	zrh, sto, mma := position{47.4, 8.5}, position{59.3, 18.1}, position{55.6, 13.0}
 	exits := []Exit{
-		{ID: "zrh1", CountryCode: "CH", CityCode: "ZRH", Priority: 50, Online: true},
-		{ID: "zrh2", CountryCode: "CH", CityCode: "ZRH", Priority: 10, Online: true},
-		{ID: "sto1", CountryCode: "SE", CityCode: "STO", Priority: 100, Online: true},
+		{ID: "zrh1", CountryCode: "CH", CityCode: "ZRH", Position: zrh, Priority: 50, Online: true},
+		{ID: "zrh2", CountryCode: "CH", CityCode: "ZRH", Position: zrh, Priority: 10, Online: true},
+		{ID: "sto1", CountryCode: "SE", CityCode: "STO", Position: sto, Priority: 100, Online: true},
+		{ID: "mma1", CountryCode: "SE", CityCode: "MMA", Position: mma, Priority: 5, Online: true},
 		{ID: "got1", CountryCode: "SE", CityCode: "GOT", Priority: 200, Online: false},
 	}
+	milan := &position{45.5, 9.2}
 	type ids = map[tailcfg.StableNodeID]bool
 	for _, c := range []struct {
-		name          string
-		sel           Selection
-		current, hint tailcfg.StableNodeID
-		avoid         ids
-		want          tailcfg.StableNodeID
+		name    string
+		sel     Selection
+		current tailcfg.StableNodeID
+		home    *position
+		avoid   ids
+		want    tailcfg.StableNodeID
 	}{
-		{"highest priority", Selection{}, "", "", nil, "sto1"},
-		{"hint wins over priority", Selection{}, "", "zrh2", nil, "zrh2"},
-		{"country", Selection{CountryCode: "CH"}, "", "sto1", nil, "zrh1"},
-		{"keeps current", Selection{CountryCode: "CH"}, "zrh2", "", nil, "zrh2"},
-		{"leaves current if it no longer fits", Selection{CountryCode: "SE"}, "zrh2", "", nil, "sto1"},
-		{"avoids broken", Selection{CountryCode: "CH"}, "", "", ids{"zrh1": true}, "zrh2"},
-		{"unless all are", Selection{"SE", "STO"}, "", "", ids{"sto1": true}, "sto1"},
-		{"offline", Selection{"SE", "GOT"}, "", "", nil, ""},
+		{"highest priority", Selection{}, "", nil, nil, "sto1"},
+		{"nearest wins over priority", Selection{}, "", milan, nil, "zrh1"},
+		{"nearest city of a country", Selection{CountryCode: "SE"}, "", milan, nil, "mma1"},
+		{"country", Selection{CountryCode: "CH"}, "", nil, nil, "zrh1"},
+		{"keeps current", Selection{CountryCode: "CH"}, "zrh2", milan, nil, "zrh2"},
+		{"leaves current if it no longer fits", Selection{CountryCode: "SE"}, "zrh2", nil, nil, "sto1"},
+		{"avoids broken", Selection{CountryCode: "CH"}, "", nil, ids{"zrh1": true}, "zrh2"},
+		{"unless all are", Selection{"SE", "STO"}, "", nil, ids{"sto1": true}, "sto1"},
+		{"offline", Selection{"SE", "GOT"}, "", nil, nil, ""},
 	} {
-		got, ok := pick(exits, c.sel, c.current, c.hint, c.avoid)
+		got, ok := pick(exits, c.sel, c.current, c.home, c.avoid)
 		if got.ID != c.want || ok != (c.want != "") {
 			t.Errorf("%s: got %q, %v; want %q", c.name, got.ID, ok, c.want)
 		}

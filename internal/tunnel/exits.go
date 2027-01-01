@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"cmp"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -18,8 +19,21 @@ type Exit struct {
 	CountryCode string
 	City        string
 	CityCode    string
+	Position    position
 	Priority    int
 	Online      bool
+}
+
+// position is a place in degrees.
+type position struct{ lat, lon float64 }
+
+// distance returns the approximate distance between two places in km.
+func (p position) distance(q position) float64 {
+	const radius = 6371
+	rad := func(deg float64) float64 { return deg * math.Pi / 180 }
+	sin2 := func(x float64) float64 { return math.Sin(x/2) * math.Sin(x/2) }
+	h := sin2(rad(q.lat-p.lat)) + math.Cos(rad(p.lat))*math.Cos(rad(q.lat))*sin2(rad(q.lon-p.lon))
+	return 2 * radius * math.Asin(math.Sqrt(min(h, 1)))
 }
 
 // Selection is the user's preferred location. Empty fields mean "any".
@@ -46,6 +60,7 @@ func mullvadExits(st *ipnstate.Status) []Exit {
 			CountryCode: p.Location.CountryCode,
 			City:        p.Location.City,
 			CityCode:    p.Location.CityCode,
+			Position:    position{p.Location.Latitude, p.Location.Longitude},
 			Priority:    p.Location.Priority,
 			Online:      p.Online,
 		})
@@ -54,9 +69,10 @@ func mullvadExits(st *ipnstate.Status) []Exit {
 }
 
 // pick chooses the server to use. It keeps current while that still fits, then
-// prefers hint, then the highest priority, choosing randomly among equals to
-// spread load. Servers in avoid are used only if nothing else matches.
-func pick(exits []Exit, sel Selection, current, hint tailcfg.StableNodeID, avoid map[tailcfg.StableNodeID]bool) (Exit, bool) {
+// prefers the location nearest to home, if that is known, then the highest
+// priority, choosing randomly among equals to spread load. Servers in avoid are
+// used only if nothing else matches.
+func pick(exits []Exit, sel Selection, current tailcfg.StableNodeID, home *position, avoid map[tailcfg.StableNodeID]bool) (Exit, bool) {
 	var fit []Exit
 	for _, e := range exits {
 		if e.Online && sel.matches(e) {
@@ -69,13 +85,20 @@ func pick(exits []Exit, sel Selection, current, hint tailcfg.StableNodeID, avoid
 	if fresh := slices.DeleteFunc(slices.Clone(fit), func(e Exit) bool { return avoid[e.ID] }); len(fresh) > 0 {
 		fit = fresh
 	}
-	for _, id := range []tailcfg.StableNodeID{current, hint} {
-		if i := slices.IndexFunc(fit, func(e Exit) bool { return e.ID == id }); i >= 0 {
-			return fit[i], true
+	if i := slices.IndexFunc(fit, func(e Exit) bool { return e.ID == current }); i >= 0 {
+		return fit[i], true
+	}
+	// Nearby data centers count as equally near.
+	dist := func(e Exit) float64 {
+		if home == nil {
+			return 0
 		}
+		return math.Round(home.distance(e.Position) / 100)
 	}
 	rand.Shuffle(len(fit), func(i, j int) { fit[i], fit[j] = fit[j], fit[i] })
-	return slices.MaxFunc(fit, func(a, b Exit) int { return cmp.Compare(a.Priority, b.Priority) }), true
+	return slices.MinFunc(fit, func(a, b Exit) int {
+		return cmp.Or(cmp.Compare(dist(a), dist(b)), cmp.Compare(b.Priority, a.Priority))
+	}), true
 }
 
 // Location is a country with its cities, for building menus.

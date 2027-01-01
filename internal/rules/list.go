@@ -97,7 +97,7 @@ func ParseRule(text string) (Rule, error) {
 
 // beforeApp matches where the app of a rule starts, up to its "@". Paths of apps
 // may contain any kind of space themselves.
-var beforeApp = regexp.MustCompile(`(^|[\s\pZ!])@`)
+var beforeApp = regexp.MustCompile(`(^!?|^[\s\v\x{85}\pZ]+!|[\s\v\x{85}\pZ])@`)
 
 // ParseSites reads any number of sites separated by spaces, commas, semicolons
 // or newlines. Other rules must be separated by commas, semicolons or newlines.

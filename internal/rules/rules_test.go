@@ -359,7 +359,7 @@ func TestListFormats(t *testing.T) {
 			t.Errorf("ParseSites accepted %q", bad)
 		}
 	}
-	if got, err := ParseSites("https://example.com/@user other.com"); err != nil || len(got) != 2 {
+	if got, err := ParseSites("https://example.com/@user https://other.com/x!@y"); err != nil || len(got) != 2 {
 		t.Errorf("ParseSites with @ in an address: %+v, %v", got, err)
 	}
 	if g := (List{{Site: "a.com", Group: "Work"}, {Site: "b.com", Group: "work"}}).Groups(); len(g) != 1 {
@@ -374,7 +374,7 @@ func TestListFormats(t *testing.T) {
 			t.Errorf("ParseSites(%q) = %+v, %v", text, got, err)
 		}
 	}
-	got, err = ParseSites("a.com\u00a0@firefox, b.com\n@/Applications/My App.app")
+	got, err = ParseSites("a.com\u0085@firefox, b.com\n@/Applications/My App.app")
 	if err != nil || len(got) != 3 || got[0] != (Rule{Site: "a.com", App: "firefox"}) || got[2].App != "/Applications/My App.app" {
 		t.Errorf("ParseSites with apps: %+v, %v", got, err)
 	}

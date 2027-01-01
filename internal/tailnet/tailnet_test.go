@@ -78,13 +78,11 @@ func TestInternal(t *testing.T) {
 	}
 }
 
-// Split DNS names must not be forgotten, or carried over to another tailnet,
-// when reading them fails.
+// While the split DNS names cannot be read, neither none nor the previous ones
+// may be assumed.
 func TestDNSConfigFailure(t *testing.T) {
 	st := sample()
-	st.Self = &ipnstate.PeerStatus{ID: "self"}
-	st.CurrentTailnet = &ipnstate.TailnetStatus{Name: "one"}
-	code := http.StatusOK
+	code, name := http.StatusOK, ""
 	mux := http.NewServeMux()
 	reply := func(v any) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(v) }
@@ -96,7 +94,7 @@ func TestDNSConfigFailure(t *testing.T) {
 			http.Error(w, "failed", code)
 			return
 		}
-		json.NewEncoder(w).Encode(&tailcfg.DNSConfig{Routes: map[string][]*dnstype.Resolver{"corp.example": nil}})
+		json.NewEncoder(w).Encode(&tailcfg.DNSConfig{Routes: map[string][]*dnstype.Resolver{name: nil}})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -106,18 +104,17 @@ func TestDNSConfigFailure(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 	for _, c := range []struct {
-		name, tailnet         string
+		name, split           string
 		code                  int
 		ok, internal, unknown bool
 	}{
-		{"unknown at first", "one", 503, false, false, true},
-		{"read", "one", 200, true, true, false},
-		{"kept", "one", 503, false, true, false},
-		{"other tailnet", "two", 503, false, false, true},
-		{"read again", "two", 200, true, true, false},
-		{"older client", "two", 404, true, false, false},
+		{"unknown at first", "corp.example", 503, false, false, true},
+		{"read", "other.example", 200, true, false, false},
+		{"changed but unreadable", "corp.example", 503, false, false, true},
+		{"read again", "corp.example", 200, true, true, false},
+		{"older client", "corp.example", 404, true, false, false},
 	} {
-		st.CurrentTailnet.Name, code = c.tailnet, c.code
+		name, code = c.split, c.code
 		ok := w.update(t.Context())
 		internal, err := w.InternalName("a.corp.example")
 		if ok != c.ok || internal != c.internal || (err != nil) != c.unknown || (w.Status().Error != "") != c.unknown {

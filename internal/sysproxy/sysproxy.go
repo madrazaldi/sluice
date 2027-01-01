@@ -31,12 +31,6 @@ const (
 	restoring = "restoring"
 )
 
-// interrupted reports whether cur is what a restoration of backup leaves behind
-// if it fails halfway, rather than a change made by someone else.
-func interrupted(cur, backup settings) bool {
-	return backup[restoring] != "" && backup[savedURL] != "" && cur["url"] == backup[savedURL]
-}
-
 // backend reads and writes one kind of proxy settings. A target is a place that
 // has its own: a network service on macOS, a desktop on Linux.
 type backend interface {
@@ -63,6 +57,27 @@ func New(path, marker string) *Manager {
 }
 
 func (m *Manager) owns(s settings) bool { return strings.Contains(s["url"], m.marker) }
+
+// interrupted reports whether cur is what a restoration of backup leaves behind
+// if it fails halfway, rather than a change made by someone else.
+func (m *Manager) interrupted(cur, backup settings) bool {
+	if backup[restoring] == "" {
+		return false
+	}
+	if backup[savedURL] != "" && cur["url"] == backup[savedURL] {
+		return true // active, but not switched off again
+	}
+	// Everything is back, except that our URL is still stored somewhere.
+	left := false
+	for k, v := range cur {
+		if strings.Contains(v, m.marker) {
+			left = true
+		} else if v != backup[k] {
+			return false
+		}
+	}
+	return left
+}
 
 func (m *Manager) load() (map[string]settings, error) {
 	b, err := os.ReadFile(m.path)
@@ -120,7 +135,7 @@ func (m *Manager) Engage(url string) error {
 			continue
 		}
 		if !m.owns(cur) {
-			if interrupted(cur, backup[t]) {
+			if m.interrupted(cur, backup[t]) {
 				delete(backup[t], restoring)
 			} else {
 				backup[t] = cur
@@ -164,7 +179,7 @@ func (m *Manager) Restore() error {
 			errs = append(errs, err)
 			continue
 		}
-		if m.owns(cur) || interrupted(cur, backup[t]) {
+		if m.owns(cur) || m.interrupted(cur, backup[t]) {
 			if b := backup[t]; b != nil && b[restoring] == "" {
 				b[restoring] = "yes"
 				if err := m.save(backup); err != nil {

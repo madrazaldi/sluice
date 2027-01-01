@@ -105,8 +105,8 @@ func (desktops) restore(t string, s settings) error {
 
 // kv is one setting. The order of writing matters in case the second one fails:
 // apply writes the URL first, so that a PAC file is never active without one.
-// restore writes the mode first, so that our URL is either still active, and
-// restoring can be tried again, or has no effect any more.
+// restore writes the mode first, so that our URL is either still active or has no
+// effect any more. Either way it is still there, and restoring can be resumed.
 type kv struct{ key, value string }
 
 func writeGNOME(list ...kv) error {

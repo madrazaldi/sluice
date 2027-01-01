@@ -66,7 +66,7 @@ func (services) apply(t, url string) error {
 }
 
 // restore needs two steps to put back an inactive URL, because setting one also
-// enables it; see interrupted.
+// enables it; see Manager.interrupted.
 func (services) restore(t string, s settings) error {
 	if u := s[savedURL]; u != "" {
 		if _, err := ns("-setautoproxyurl", t, u); err != nil {

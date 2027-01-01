@@ -1,11 +1,10 @@
-// Package sandbox runs programs whose entire network access is the Mullvad
-// tunnel, including programs that ignore proxy settings and UDP traffic.
+// Package sandbox runs programs whose entire network access goes around the exit
+// node, including programs that ignore proxy settings and UDP traffic.
 //
 // On Linux the program runs in its own network namespace, created without
 // privileges through a user namespace. The only way out is a TUN device whose
 // other end is a userspace network stack in the main sluice process, which
-// forwards every flow through the tunnel. If sluice exits, the program is
-// offline; it can never fall back to the host's network.
+// forwards every flow. If sluice exits, the program is offline.
 //
 // Other systems have no unprivileged equivalent; see [Supported].
 package sandbox

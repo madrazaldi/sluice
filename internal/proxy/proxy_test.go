@@ -48,7 +48,7 @@ func (r *recorder) take() []string {
 type fixture struct {
 	s              *Server
 	addr           string
-	tunnel, direct *recorder
+	bypass, system *recorder
 	app            string
 }
 
@@ -59,9 +59,9 @@ func setup(t *testing.T, mode rules.Mode, list rules.List) *fixture {
 	}))
 	t.Cleanup(web.Close)
 	backend := web.Listener.Addr().String()
-	f := &fixture{tunnel: &recorder{backend: backend}, direct: &recorder{backend: backend}, app: "/usr/bin/other"}
+	f := &fixture{bypass: &recorder{backend: backend}, system: &recorder{backend: backend}, app: "/usr/bin/other"}
 	f.s = &Server{
-		Tunnel: f.tunnel.dial, Direct: f.direct.dial, Token: "secret",
+		Bypass: f.bypass.dial, System: f.system.dial, Token: "secret",
 		Lookup: func(_, _ uint16) rules.App { return rules.App{Paths: []string{f.app}} },
 	}
 	set, err := rules.Compile(mode, list)
@@ -119,9 +119,9 @@ func TestRouting(t *testing.T) {
 				if strings.Contains(body, "Forwarded") || strings.Contains(body, "Proxy") {
 					t.Errorf("proxy leaks headers: %s", body)
 				}
-				used, unused := f.direct, f.tunnel
-				if c.listed == (mode == rules.Include) {
-					used, unused = f.tunnel, f.direct
+				used, unused := f.system, f.bypass
+				if c.listed == (mode == rules.Exclude) {
+					used, unused = f.bypass, f.system
 				}
 				if got := used.take(); len(got) != 1 || got[0] != c.host+":80" {
 					t.Errorf("%s %s %+v: wanted path dialed %v", mode, scheme, c, got)
@@ -134,10 +134,10 @@ func TestRouting(t *testing.T) {
 	}
 }
 
-// A broken tunnel must produce errors, never direct connections.
-func TestFailsClosed(t *testing.T) {
+// A connection that fails one way must never be tried the other way.
+func TestNoFallback(t *testing.T) {
 	f := setup(t, rules.Exclude, rules.List{})
-	f.tunnel.err = errors.New("tunnel down")
+	f.system.err = errors.New("exit node down")
 	for _, target := range []string{"http://a.com/", "https://a.com/"} {
 		for _, scheme := range []string{"http", "socks5h"} {
 			if code, body := f.get(t, scheme, "", target); code != 502 && code != 0 {
@@ -145,25 +145,25 @@ func TestFailsClosed(t *testing.T) {
 			}
 		}
 	}
-	if got := f.direct.take(); len(got) != 0 {
+	if got := f.bypass.take(); len(got) != 0 {
 		t.Errorf("leaked: %v", got)
 	}
 }
 
 func TestForcedByCredentials(t *testing.T) {
-	f := setup(t, rules.Include, rules.List{})
+	f := setup(t, rules.Exclude, rules.List{})
 	for _, scheme := range []string{"http", "socks5h"} {
-		if code, _ := f.get(t, scheme, "tunnel:secret@", "http://x.com/"); code != 200 {
+		if code, _ := f.get(t, scheme, "bypass:secret@", "http://x.com/"); code != 200 {
 			t.Errorf("%s: %d", scheme, code)
 		}
-		if got := f.tunnel.take(); len(got) != 1 {
-			t.Errorf("%s: tunnel dialed %v", scheme, got)
+		if got := f.bypass.take(); len(got) != 1 {
+			t.Errorf("%s: dialed %v", scheme, got)
 		}
-		if code, _ := f.get(t, scheme, "tunnel:wrong@", "http://x.com/"); code == 200 {
+		if code, _ := f.get(t, scheme, "bypass:wrong@", "http://x.com/"); code == 200 {
 			t.Errorf("%s: wrong credentials accepted", scheme)
 		}
-		if got := f.direct.take(); len(got) != 0 {
-			t.Errorf("%s: wrong credentials went direct: %v", scheme, got)
+		if got := f.system.take(); len(got) != 0 {
+			t.Errorf("%s: wrong credentials connected: %v", scheme, got)
 		}
 	}
 }
@@ -207,11 +207,11 @@ func TestRuleChangeClosesStreams(t *testing.T) {
 	if _, err := http.ReadResponse(staysR, nil); err != nil {
 		t.Errorf("unaffected stream was closed: %v", err)
 	}
-	f.s.CloseTunneled()
+	f.s.CloseAll(false)
 	if _, err := staysR.ReadByte(); err == nil {
 		// Drain the buffered body, then expect EOF.
 		if _, err := io.Copy(io.Discard, staysR); errors.Is(err, context.DeadlineExceeded) {
-			t.Error("CloseTunneled left a stream open")
+			t.Error("CloseAll left a stream open")
 		}
 	}
 }

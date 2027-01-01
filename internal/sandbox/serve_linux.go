@@ -23,8 +23,8 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// DialFunc connects to an address through the tunnel. It must refuse addresses
-// that are not reachable that way.
+// DialFunc connects to an address on a program's behalf. It must refuse
+// addresses that programs in a sandbox should not reach.
 type DialFunc func(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error)
 
 const (

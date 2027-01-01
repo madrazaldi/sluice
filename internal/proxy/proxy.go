@@ -1,9 +1,9 @@
 // Package proxy is the loopback HTTP and SOCKS5 proxy that applies the rules.
 //
 // Both protocols share one port. Each connection or request is routed by host
-// and by the program that opened it: either through the tunnel, where a failure
-// is reported to the client and never retried direct, or through the host's
-// normal network.
+// and by the program that opened it: either around the exit node, or the way the
+// system routes everything. A failure is reported to the client; the other way
+// is never tried.
 package proxy
 
 import (
@@ -30,24 +30,24 @@ import (
 // DialFunc connects to "host:port".
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-// Username, used with the proxy's token as password, forces a client's traffic
-// into the tunnel regardless of the rules. "sluice run" uses it.
-const Username = "tunnel"
+// Username, used with the proxy's token as password, sends a client's traffic
+// around the exit node regardless of the rules. "sluice run" uses it.
+const Username = "bypass"
 
 // Server is the proxy. Configure the fields before calling Serve.
 type Server struct {
-	Tunnel DialFunc
-	Direct DialFunc
+	Bypass DialFunc // around the exit node
+	System DialFunc // as any other program would connect
 	// Lookup identifies the program behind a client connection.
 	Lookup func(clientPort, serverPort uint16) rules.App
 	Token  string
 	// PAC handles requests addressed to the proxy itself.
 	PAC http.Handler
 
-	rules atomic.Pointer[rules.Set] // nil: everything direct
+	rules atomic.Pointer[rules.Set] // nil: nothing bypasses the exit node
 	addr  *net.TCPAddr
 
-	tunnelTr, directTr *http.Transport
+	bypassTr, systemTr *http.Transport
 
 	mu    sync.Mutex
 	conns map[*session]struct{}
@@ -58,22 +58,29 @@ type session struct {
 	host   string
 	app    func() rules.App
 	forced bool
-	tunnel bool
+	bypass bool
 	close  func()
 }
 
-// SetRules installs a new rule set; nil sends everything direct. Streams that
+// SetRules installs a new rule set; nil leaves everything to the system. Streams that
 // would now be routed differently are closed, so that clients reconnect.
 func (s *Server) SetRules(r *rules.Set) {
 	s.rules.Store(r)
-	s.closeSessions(func(x *session) bool { return s.decide(x.host, x.app, x.forced).Tunnel != x.tunnel })
+	s.closeSessions(func(x *session) bool { return s.decide(x.host, x.app, x.forced).Bypass != x.bypass })
 }
 
-// CloseTunneled closes all streams through the tunnel, after the exit changed.
-func (s *Server) CloseTunneled() {
-	s.closeSessions(func(x *session) bool { return x.tunnel })
-	if s.tunnelTr != nil {
-		s.tunnelTr.CloseIdleConnections()
+// CloseAll closes all streams that do, or do not, bypass the exit node. They are
+// stale after the network, or the exit node, has changed.
+func (s *Server) CloseAll(bypass bool) {
+	s.closeSessions(func(x *session) bool { return x.bypass == bypass })
+	s.mu.Lock()
+	tr := s.systemTr
+	if bypass {
+		tr = s.bypassTr
+	}
+	s.mu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
 }
 
@@ -107,21 +114,22 @@ func (s *Server) track(x *session) (done func()) {
 
 func (s *Server) decide(host string, app func() rules.App, forced bool) rules.Decision {
 	if forced {
-		return rules.Decision{Tunnel: true, Reason: "started with sluice run"}
+		return rules.Decision{Bypass: true, Reason: "started with sluice run"}
 	}
 	r := s.rules.Load()
 	if r == nil {
-		return rules.Decision{Reason: "sluice is off"}
+		return rules.Decision{Reason: "split tunneling is off"}
 	}
 	return r.Decide(host, app)
 }
 
-func (s *Server) dialer(tunnel bool) DialFunc {
-	if tunnel {
-		return s.Tunnel
+func (s *Server) dialer(bypass bool) DialFunc {
+	dial := s.System
+	if bypass {
+		dial = s.Bypass
 	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		c, err := s.Direct(ctx, network, address)
+		c, err := dial(ctx, network, address)
 		if err == nil && c.RemoteAddr().String() == s.addr.String() {
 			c.Close()
 			return nil, errors.New("refusing to proxy to myself")
@@ -133,8 +141,9 @@ func (s *Server) dialer(tunnel bool) DialFunc {
 // Serve accepts connections on ln until it is closed.
 func (s *Server) Serve(ln net.Listener) error {
 	s.addr = ln.Addr().(*net.TCPAddr)
-	s.tunnelTr = newTransport(s.dialer(true))
-	s.directTr = newTransport(s.dialer(false))
+	s.mu.Lock()
+	s.bypassTr, s.systemTr = newTransport(s.dialer(true)), newTransport(s.dialer(false))
+	s.mu.Unlock()
 	httpLn := &chanListener{addr: ln.Addr(), ch: make(chan net.Conn), done: make(chan struct{})}
 	defer httpLn.Close()
 	srv := &http.Server{
@@ -204,7 +213,7 @@ func (s *Server) validAuth(user, pass string) bool {
 }
 
 // forced parses Proxy-Authorization. Credentials that are present but wrong are
-// an error: a client that meant to be tunneled must not silently go direct.
+// an error: the client would not get the route it asked for.
 func (s *Server) forced(h http.Header) (bool, error) {
 	v := h.Get("Proxy-Authorization")
 	if v == "" {
@@ -241,13 +250,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := s.decide(r.URL.Hostname(), app, forced)
-	tr := s.directTr
-	if d.Tunnel {
-		tr = s.tunnelTr
+	tr := s.systemTr
+	if d.Bypass {
+		tr = s.bypassTr
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	defer s.track(&session{r.URL.Hostname(), app, forced, d.Tunnel, cancel})()
+	defer s.track(&session{r.URL.Hostname(), app, forced, d.Bypass, cancel})()
 	(&httputil.ReverseProxy{
 		Transport:     tr,
 		Rewrite:       func(*httputil.ProxyRequest) {}, // adds no forwarding headers
@@ -258,11 +267,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func badGateway(w http.ResponseWriter, d rules.Decision, err error) {
-	via := "direct"
-	if d.Tunnel {
-		via = "via Mullvad"
+	how := "could not connect"
+	if d.Bypass {
+		how = "could not connect around the exit node"
 	}
-	http.Error(w, fmt.Sprintf("sluice: could not connect %s (%s): %v", via, d.Reason, err), http.StatusBadGateway)
+	http.Error(w, fmt.Sprintf("sluice: %s (%s): %v", how, d.Reason, err), http.StatusBadGateway)
 }
 
 func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request, app func() rules.App, forced bool) {
@@ -272,7 +281,7 @@ func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request, app func()
 		return
 	}
 	d := s.decide(host, app, forced)
-	up, err := s.dialer(d.Tunnel)(r.Context(), "tcp", r.Host)
+	up, err := s.dialer(d.Bypass)(r.Context(), "tcp", r.Host)
 	if err != nil {
 		badGateway(w, d, err)
 		return
@@ -286,7 +295,7 @@ func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request, app func()
 	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
 	}
-	s.splice(&peekedConn{c, rw.Reader}, up, &session{host: host, app: app, forced: forced, tunnel: d.Tunnel})
+	s.splice(&peekedConn{c, rw.Reader}, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass})
 }
 
 // splice copies in both directions until both sides are done.
@@ -294,7 +303,7 @@ func (s *Server) splice(client, up net.Conn, x *session) {
 	x.close = func() { client.Close(); up.Close() }
 	defer s.track(x)()
 	// The rules may have changed between deciding and tracking.
-	if s.decide(x.host, x.app, x.forced).Tunnel != x.tunnel {
+	if s.decide(x.host, x.app, x.forced).Bypass != x.bypass {
 		return
 	}
 	var wg sync.WaitGroup
@@ -367,7 +376,7 @@ func (s *Server) serveSOCKS(c *peekedConn) {
 	d := s.decide(host, app, forced)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	up, err := s.dialer(d.Tunnel)(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
+	up, err := s.dialer(d.Bypass)(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
 	if err != nil {
 		reply(socksUnreachable)
 		return
@@ -376,7 +385,7 @@ func (s *Server) serveSOCKS(c *peekedConn) {
 	if reply(socksOK) != nil {
 		return
 	}
-	s.splice(c, up, &session{host: host, app: app, forced: forced, tunnel: d.Tunnel})
+	s.splice(c, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass})
 }
 
 func readBytes(r io.Reader) ([]byte, error) {

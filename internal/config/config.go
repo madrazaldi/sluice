@@ -2,7 +2,6 @@
 package config
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,12 +17,6 @@ import (
 	"github.com/madrazaldi/sluice/internal/rules"
 )
 
-// Exit is the preferred Mullvad location. Empty fields mean "any".
-type Exit struct {
-	Country string `json:"country"` // ISO 3166-1 alpha-2, upper case
-	City    string `json:"city"`    // Tailscale city code, upper case
-}
-
 // Config is the persisted state.
 type Config struct {
 	Enabled bool       `json:"enabled"`
@@ -31,22 +24,18 @@ type Config struct {
 	// Each mode keeps its own list, so switching modes never inverts a list.
 	Include rules.List `json:"include"`
 	Exclude rules.List `json:"exclude"`
-	Exit    Exit       `json:"exit"`
 
 	// ManageSystemProxy lets sluice point the OS proxy settings at its PAC file.
 	ManageSystemProxy bool `json:"manage_system_proxy"`
 	ProxyPort         int  `json:"proxy_port"`
-	// Hostname of sluice's own node in the tailnet; empty derives one.
-	Hostname string `json:"hostname,omitempty"`
-	// Onboarded is set once the tunnel has worked. From then on, sluice takes
-	// over the system proxy at launch instead of waiting for the tunnel.
-	Onboarded bool `json:"onboarded"`
 }
 
-// Default returns the settings of a fresh install.
+// Default returns the settings of a fresh install, which change nothing until
+// the user lists something: everything uses the exit node.
 func Default() Config {
 	return Config{
-		Mode:              rules.Include,
+		Enabled:           true,
+		Mode:              rules.Exclude,
 		Include:           rules.List{Sites: []string{}, Apps: []string{}},
 		Exclude:           rules.List{Sites: []string{}, Apps: []string{}},
 		ManageSystemProxy: true,
@@ -125,9 +114,7 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&s.cfg); err != nil {
+	if err := json.Unmarshal(b, &s.cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", s.Path("config.json"), err)
 	}
 	if err := s.cfg.validate(); err != nil {

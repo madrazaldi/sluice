@@ -6,16 +6,13 @@ package tray
 import (
 	"context"
 	"log"
-	"reflect"
 	"runtime"
 
 	"fyne.io/systray"
 	"github.com/madrazaldi/sluice/internal/app"
-	"github.com/madrazaldi/sluice/internal/browser"
-	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/rules"
-	"github.com/madrazaldi/sluice/internal/tunnel"
+	"github.com/madrazaldi/sluice/internal/tailnet"
 )
 
 // Available reports whether this build has a tray.
@@ -24,16 +21,11 @@ const Available = true
 type menu struct {
 	app *app.App
 
-	status, detail, action *systray.MenuItem
-	enabled                *systray.MenuItem
-	include, exclude       *systray.MenuItem
-	exit                   *systray.MenuItem
-	exits                  map[config.Exit]*systray.MenuItem
-	countries              []*systray.MenuItem // direct children of exit
-	locations              []tunnel.Location
+	status, detail   *systray.MenuItem
+	enabled          *systray.MenuItem
+	include, exclude *systray.MenuItem
 
-	actionURL string
-	icon      look
+	icon look
 }
 
 // Run shows the tray and blocks the main thread until ctx is done. It calls
@@ -79,37 +71,18 @@ func (m *menu) build(quit func()) {
 	m.detail = systray.AddMenuItem("", "")
 	m.detail.Disable()
 	m.detail.Hide()
-	m.action = systray.AddMenuItem("", "")
-	m.action.Hide()
-	onClick(m.action, func() {
-		if err := browser.Open(m.actionURL); err != nil {
-			log.Print(err)
-		}
-	})
 	systray.AddSeparator()
 	m.enabled = systray.AddMenuItemCheckbox("Split tunneling on", "", false)
 	onClick(m.enabled, func() { m.do(ipc.Command{Op: ipc.OpEnable, Enabled: !m.enabled.Checked()}) })
 	systray.AddSeparator()
-	m.include = systray.AddMenuItemCheckbox("Include: only listed use Mullvad", "", false)
+	m.include = systray.AddMenuItemCheckbox("Include: only listed use the exit node", "", false)
 	onClick(m.include, func() { m.do(ipc.Command{Op: ipc.OpMode, Mode: rules.Include}) })
-	m.exclude = systray.AddMenuItemCheckbox("Exclude: all but listed use Mullvad", "", false)
+	m.exclude = systray.AddMenuItemCheckbox("Exclude: all but listed use the exit node", "", false)
 	onClick(m.exclude, func() { m.do(ipc.Command{Op: ipc.OpMode, Mode: rules.Exclude}) })
-	m.exit = systray.AddMenuItem("Exit location", "")
-	m.addExit(m.exit, "Automatic (nearest)", config.Exit{})
 	systray.AddSeparator()
 	settings := systray.AddMenuItem("Edit apps and sites…", "")
 	onClick(settings, func() { m.do(ipc.Command{Op: ipc.OpSettings}) })
 	onClick(systray.AddMenuItem("Quit sluice", ""), quit)
-}
-
-func (m *menu) addExit(parent *systray.MenuItem, title string, e config.Exit) *systray.MenuItem {
-	i := parent.AddSubMenuItemCheckbox(title, "", false)
-	onClick(i, func() { m.do(ipc.Command{Op: ipc.OpExit, Exit: e}) })
-	if m.exits == nil {
-		m.exits = map[config.Exit]*systray.MenuItem{}
-	}
-	m.exits[e] = i
-	return i
 }
 
 func check(i *systray.MenuItem, on bool) {
@@ -126,70 +99,28 @@ func (m *menu) update(s *ipc.State) {
 	m.status.SetTitle(text)
 	systray.SetTooltip("sluice: " + text)
 
-	if s.Enabled && s.Tunnel.ExitIP != "" {
-		m.detail.SetTitle(s.Tunnel.Country + " · " + s.Tunnel.ExitIP)
+	detail := s.Problem
+	if detail == "" {
+		detail = s.SystemProxy.Error
+	}
+	if s.Enabled && s.Tailscale.Phase == tailnet.NoExit {
+		detail = "Choose one in Tailscale to split traffic"
+		if s.Tailscale.OffersExit {
+			detail = "This computer offers itself as an exit node"
+		}
+	}
+	m.detail.SetTitle(detail)
+	if detail != "" {
 		m.detail.Show()
 	} else {
 		m.detail.Hide()
-	}
-
-	switch s.Tunnel.Phase {
-	case tunnel.NeedsLogin:
-		m.setAction("Sign in to Tailscale…", s.Tunnel.AuthURL)
-	case tunnel.NoMullvad:
-		m.setAction("How to get Mullvad access…", ipc.MullvadHelpURL)
-	case tunnel.NeedsApproval:
-		m.setAction("Approve device…", ipc.MachinesURL)
-	default:
-		m.setAction("", "")
 	}
 
 	check(m.enabled, s.Enabled)
 	check(m.include, s.Mode == rules.Include)
 	check(m.exclude, s.Mode == rules.Exclude)
 
-	// Servers come and go, but the set of locations rarely changes. An empty
-	// list only means that we are not connected right now.
-	if len(s.Locations) > 0 && !reflect.DeepEqual(s.Locations, m.locations) {
-		m.rebuildExits(s.Locations)
-	}
-	for e, i := range m.exits {
-		check(i, e == s.Exit)
-	}
-	m.setIcon(look{open: s.Enabled, alert: !ok})
-}
-
-func (m *menu) setAction(title, url string) {
-	m.actionURL = url
-	if url == "" {
-		m.action.Hide()
-		return
-	}
-	m.action.SetTitle(title)
-	m.action.Show()
-}
-
-func (m *menu) rebuildExits(locations []tunnel.Location) {
-	for _, i := range m.countries {
-		i.Remove() // with its children
-	}
-	m.countries = nil
-	m.exits = map[config.Exit]*systray.MenuItem{{}: m.exits[config.Exit{}]}
-	for _, l := range locations {
-		if len(l.Cities) == 1 {
-			i := m.addExit(m.exit, l.Name+" · "+l.Cities[0].Name, config.Exit{Country: l.Code})
-			m.countries = append(m.countries, i)
-			continue
-		}
-		// Parents of submenus cannot be clicked on macOS, hence "Any city".
-		parent := m.exit.AddSubMenuItem(l.Name, "")
-		m.addExit(parent, "Any city", config.Exit{Country: l.Code})
-		for _, c := range l.Cities {
-			m.addExit(parent, c.Name, config.Exit{Country: l.Code, City: c.Code})
-		}
-		m.countries = append(m.countries, parent)
-	}
-	m.locations = locations
+	m.setIcon(look{open: s.Splitting(), alert: !ok})
 }
 
 func (m *menu) setIcon(l look) {

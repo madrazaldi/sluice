@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -15,30 +16,30 @@ import (
 	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/rules"
-	"github.com/madrazaldi/sluice/internal/tunnel"
+	"github.com/madrazaldi/sluice/internal/tailnet"
 )
 
-type fakeTunnel struct {
-	mu  sync.Mutex
-	st  tunnel.Status
-	sel tunnel.Selection
+type fakeTailscale struct {
+	mu sync.Mutex
+	st tailnet.Status
 }
 
-func (f *fakeTunnel) Run(ctx context.Context) error { <-ctx.Done(); return nil }
-func (f *fakeTunnel) Status() tunnel.Status {
+func (f *fakeTailscale) Run(ctx context.Context) { <-ctx.Done() }
+func (f *fakeTailscale) Status() tailnet.Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.st
 }
-func (f *fakeTunnel) Locations() []tunnel.Location { return nil }
-func (f *fakeTunnel) Select(s tunnel.Selection) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sel = s
+
+type fakeBypass struct{}
+
+func (fakeBypass) Dial(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("bypass")
 }
-func (f *fakeTunnel) Dial(context.Context, string, string) (net.Conn, error) {
-	return nil, errors.New("tunnel")
+func (fakeBypass) DialAddr(context.Context, string, netip.AddrPort) (net.Conn, error) {
+	return nil, errors.New("bypass")
 }
+func (fakeBypass) Check() error { return errors.New("strict filtering") }
 
 type fakeSys struct {
 	mu  sync.Mutex
@@ -49,7 +50,7 @@ func (f *fakeSys) Engage(u string) error { f.mu.Lock(); defer f.mu.Unlock(); f.u
 func (f *fakeSys) Restore() error        { return f.Engage("") }
 func (f *fakeSys) get() string           { f.mu.Lock(); defer f.mu.Unlock(); return f.url }
 
-func start(t *testing.T, edit func(*config.Config)) (*App, *fakeTunnel, *fakeSys, *ipc.Client, func()) {
+func start(t *testing.T, edit func(*config.Config)) (*App, *fakeTailscale, *fakeSys, *ipc.Client, func()) {
 	t.Helper()
 	// Not t.TempDir: macOS limits socket paths to 104 bytes.
 	dir, err := os.MkdirTemp("/tmp", "sluice")
@@ -74,8 +75,8 @@ func start(t *testing.T, edit func(*config.Config)) (*App, *fakeTunnel, *fakeSys
 		t.Fatal(err)
 	}
 	a := &App{store: store}
-	ft, fs := &fakeTunnel{st: tunnel.Status{Phase: tunnel.NeedsLogin}}, &fakeSys{}
-	if err := a.init(ft, fs); err != nil {
+	ft, fs := &fakeTailscale{st: tailnet.Status{Phase: tailnet.NoExit}}, &fakeSys{}
+	if err := a.init(ft, fakeBypass{}, fs); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -114,33 +115,30 @@ func fetch(t *testing.T, url string) (int, string) {
 }
 
 func TestSystemProxyLifecycle(t *testing.T) {
-	a, ft, fs, c, stop := start(t, nil)
-	if _, err := c.Do(ipc.Command{Op: ipc.OpEnable, Enabled: true}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if fs.get() != "" {
-		t.Fatal("captured traffic before the tunnel ever worked; the user could not sign in")
-	}
-	set := func(p tunnel.Phase) {
+	a, ft, fs, c, stop := start(t, func(c *config.Config) { c.Exclude.Sites = []string{"first.com"} })
+	set := func(s tailnet.Status) {
 		ft.mu.Lock()
-		ft.st.Phase = p
+		ft.st = s
 		ft.mu.Unlock()
 		a.kick()
 	}
-	set(tunnel.Connected)
+	time.Sleep(50 * time.Millisecond)
+	if fs.get() != "" {
+		t.Fatal("changed the system proxy without an exit node")
+	}
+	set(tailnet.Status{Phase: tailnet.Active, Exit: "x", City: "Zurich"})
 	eventually(t, "proxy engaged", func() bool { return fs.get() != "" })
 	first := fs.get()
-
-	// Fail closed: a broken tunnel keeps traffic captured.
-	set(tunnel.Connecting)
-	time.Sleep(50 * time.Millisecond)
-	if fs.get() != first {
-		t.Error("released traffic while the tunnel was down")
+	if code, body := fetch(t, first); code != 200 || !strings.Contains(body, `"first.com":true`) {
+		t.Errorf("PAC: %d %s", code, body)
+	}
+	s, err := c.State(t.Context(), 0)
+	if err != nil || !s.Splitting() || s.Problem != "strict filtering" {
+		t.Errorf("state: %+v, %v", s, err)
 	}
 
 	// New rules need a new URL, or browsers keep the old file.
-	if _, err := c.Do(ipc.Command{Op: ipc.OpAdd, Mode: rules.Include, Kind: ipc.KindSite, Value: "https://Example.com/x"}); err != nil {
+	if _, err := c.Do(ipc.Command{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindSite, Value: "https://Example.com/x"}); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "new PAC URL", func() bool { return fs.get() != first })
@@ -151,10 +149,20 @@ func TestSystemProxyLifecycle(t *testing.T) {
 		t.Errorf("PAC without the token: %d", code)
 	}
 
+	// Disconnecting in Tailscale releases everything; connecting resumes.
+	old := fs.get()
+	set(tailnet.Status{Phase: tailnet.NoExit})
+	eventually(t, "proxy released without an exit node", func() bool { return fs.get() == "" })
+	if _, body := fetch(t, old); body != string(directPAC) {
+		t.Errorf("PAC without an exit node: %s", body)
+	}
+	set(tailnet.Status{Phase: tailnet.Active, Exit: "y"})
+	eventually(t, "proxy engaged again", func() bool { return fs.get() != "" })
+
 	if _, err := c.Do(ipc.Command{Op: ipc.OpEnable}); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "proxy released", func() bool { return fs.get() == "" })
+	eventually(t, "proxy released when switched off", func() bool { return fs.get() == "" })
 	c.Do(ipc.Command{Op: ipc.OpEnable, Enabled: true})
 	eventually(t, "proxy engaged again", func() bool { return fs.get() != "" })
 	stop()
@@ -163,23 +171,18 @@ func TestSystemProxyLifecycle(t *testing.T) {
 	}
 }
 
-func TestCapturesAtLaunchOnceOnboarded(t *testing.T) {
-	_, _, fs, _, _ := start(t, func(c *config.Config) { c.Enabled, c.Onboarded = true, true })
-	eventually(t, "proxy engaged without waiting for the tunnel", func() bool { return fs.get() != "" })
-}
-
 func TestCommands(t *testing.T) {
-	_, ft, _, c, _ := start(t, nil)
+	_, _, _, c, _ := start(t, nil)
 	s, err := c.State(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := make(chan ipc.State)
 	go func() { x, _ := c.State(context.Background(), s.Rev); got <- x }()
-	if _, err := c.Do(ipc.Command{Op: ipc.OpMode, Mode: rules.Exclude}); err != nil {
+	if _, err := c.Do(ipc.Command{Op: ipc.OpMode, Mode: rules.Include}); err != nil {
 		t.Fatal(err)
 	}
-	if x := <-got; x.Mode != rules.Exclude || x.Rev == s.Rev {
+	if x := <-got; x.Mode != rules.Include || x.Rev == s.Rev {
 		t.Errorf("watcher got %+v", x)
 	}
 	for _, cmd := range []ipc.Command{
@@ -187,7 +190,6 @@ func TestCommands(t *testing.T) {
 		{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindApp, Value: "/usr/bin/foo"}, // no duplicate
 		{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindSite, Value: "8.8.8.0/24"},
 		{Op: ipc.OpAdd, Mode: rules.Include, Kind: ipc.KindSite, Value: "a.com"},
-		{Op: ipc.OpExit, Exit: config.Exit{Country: "CH", City: "ZRH"}},
 	} {
 		if s, err = c.Do(cmd); err != nil {
 			t.Fatal(err)
@@ -195,9 +197,6 @@ func TestCommands(t *testing.T) {
 	}
 	if len(s.Exclude.Apps) != 1 || len(s.Exclude.Sites) != 1 || len(s.Include.Sites) != 1 || len(s.Include.Apps) != 0 {
 		t.Errorf("lists: %+v %+v", s.Include, s.Exclude)
-	}
-	if ft.sel != (tunnel.Selection{CountryCode: "CH", CityCode: "ZRH"}) {
-		t.Errorf("selection: %+v", ft.sel)
 	}
 	if s, err = c.Do(ipc.Command{Op: ipc.OpRemove, Mode: rules.Exclude, Kind: ipc.KindApp, Value: "/usr/bin/foo"}); err != nil || len(s.Exclude.Apps) != 0 {
 		t.Errorf("remove: %+v, %v", s.Exclude, err)

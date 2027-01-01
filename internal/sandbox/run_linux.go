@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/madrazaldi/sluice/internal/tunnel"
+	"github.com/madrazaldi/sluice/internal/bypass"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,7 +24,7 @@ const Supported = true
 
 const (
 	tunName = "sluice0"
-	tunMTU  = 1280 // Tailscale's MTU, so that UDP path MTU discovery works
+	tunMTU  = 1500
 
 	connFD = 3 // the connection to the main process, in Init
 )
@@ -138,8 +138,8 @@ func cleanEnv(env []string) (out []string) {
 	return append(out, "SLUICE_SANDBOX=1")
 }
 
-// setupDNS makes name lookups use Mullvad's resolver. Without this they would
-// leave the sandbox through the unix sockets of systemd-resolved or nscd.
+// setupDNS makes name lookups go through the TUN device. Without this they would
+// use the exit node, through the unix sockets of systemd-resolved or nscd.
 func setupDNS(dir string) error {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("making mounts private: %w", err)
@@ -157,7 +157,7 @@ func setupDNS(dir string) error {
 		}
 	}
 	for name, content := range map[string]string{
-		"/etc/resolv.conf":   "nameserver " + tunnel.Resolver.Addr().String() + "\noptions edns0\n",
+		"/etc/resolv.conf":   "nameserver " + bypass.DNSAddr.Addr().String() + "\noptions edns0\n",
 		"/etc/nsswitch.conf": nsswitch(),
 	} {
 		target, err := filepath.EvalSymlinks(name)

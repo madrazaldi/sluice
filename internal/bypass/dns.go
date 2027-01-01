@@ -1,4 +1,4 @@
-package tunnel
+package bypass
 
 import (
 	"context"
@@ -15,18 +15,12 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// Resolver is the DNS server Mullvad runs inside its tunnels. Tailscale
-// advertises the same address for every Mullvad exit node.
-var Resolver = netip.MustParseAddrPort("10.64.0.1:53")
-
 type dialFunc func(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error)
 
 // resolver is a small stub resolver that talks only through dial. The standard
-// library's resolver is unsuitable: it consults the host's hosts file, search
-// domains and resolver configuration.
+// library's resolver always asks the servers the system is configured with.
 type resolver struct {
-	dial   dialFunc
-	server netip.AddrPort
+	dial dialFunc
 
 	mu    sync.Mutex
 	cache map[string]cached
@@ -45,8 +39,8 @@ func (r *resolver) flush() {
 	r.mu.Unlock()
 }
 
-// lookup returns the addresses of host, IPv4 first.
-func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+// lookup asks servers for the addresses of host and returns them, IPv4 first.
+func (r *resolver) lookup(ctx context.Context, host string, servers []netip.AddrPort) ([]netip.Addr, error) {
 	r.mu.Lock()
 	c, ok := r.cache[host]
 	r.mu.Unlock()
@@ -62,15 +56,15 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 	var res [2]result
 	var wg sync.WaitGroup
 	for i, t := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
-		wg.Go(func() { res[i].ips, res[i].ttl, res[i].err = r.query(ctx, host, t) })
+		wg.Go(func() { res[i].ips, res[i].ttl, res[i].err = r.query(ctx, host, t, servers) })
 	}
 	wg.Wait()
 	ips := append(append([]netip.Addr{}, res[0].ips...), res[1].ips...)
 	if len(ips) == 0 {
 		if err := errors.Join(res[0].err, res[1].err); err != nil {
-			return nil, fmt.Errorf("resolving %s in the tunnel: %w", host, err)
+			return nil, fmt.Errorf("resolving %s: %w", host, err)
 		}
-		return nil, fmt.Errorf("resolving %s in the tunnel: no addresses", host)
+		return nil, fmt.Errorf("resolving %s: no addresses", host)
 	}
 	// A failed half is not cached for long, so that it is retried soon.
 	ttl := 5 * time.Minute
@@ -90,7 +84,7 @@ func (r *resolver) lookup(ctx context.Context, host string) ([]netip.Addr, error
 	return ips, nil
 }
 
-func (r *resolver) query(ctx context.Context, host string, t dnsmessage.Type) ([]netip.Addr, time.Duration, error) {
+func (r *resolver) query(ctx context.Context, host string, t dnsmessage.Type, servers []netip.AddrPort) ([]netip.Addr, time.Duration, error) {
 	name, err := dnsmessage.NewName(host + ".")
 	if err != nil {
 		return nil, 0, err
@@ -105,13 +99,14 @@ func (r *resolver) query(ctx context.Context, host string, t dnsmessage.Type) ([
 		return nil, 0, err
 	}
 	var lastErr error
-	for range 3 {
+	for i := range max(3, len(servers)) {
 		if ctx.Err() != nil {
 			break
 		}
-		resp, err := r.udp(ctx, msg, id, q)
+		server := servers[i%len(servers)]
+		resp, err := r.udp(ctx, server, msg, id, q)
 		if err == nil && resp.Truncated {
-			resp, err = r.tcp(ctx, msg, id, q)
+			resp, err = r.tcp(ctx, server, msg, id, q)
 		}
 		if err != nil {
 			lastErr = err
@@ -122,8 +117,8 @@ func (r *resolver) query(ctx context.Context, host string, t dnsmessage.Type) ([
 	return nil, 0, errors.Join(lastErr, ctx.Err())
 }
 
-func (r *resolver) udp(ctx context.Context, msg []byte, id uint16, q dnsmessage.Question) (*dnsmessage.Message, error) {
-	c, err := r.dial(ctx, "udp", r.server)
+func (r *resolver) udp(ctx context.Context, server netip.AddrPort, msg []byte, id uint16, q dnsmessage.Question) (*dnsmessage.Message, error) {
+	c, err := r.dial(ctx, "udp", server)
 	if err != nil {
 		return nil, err
 	}
@@ -144,8 +139,8 @@ func (r *resolver) udp(ctx context.Context, msg []byte, id uint16, q dnsmessage.
 	}
 }
 
-func (r *resolver) tcp(ctx context.Context, msg []byte, id uint16, q dnsmessage.Question) (*dnsmessage.Message, error) {
-	c, err := r.dial(ctx, "tcp", r.server)
+func (r *resolver) tcp(ctx context.Context, server netip.AddrPort, msg []byte, id uint16, q dnsmessage.Question) (*dnsmessage.Message, error) {
+	c, err := r.dial(ctx, "tcp", server)
 	if err != nil {
 		return nil, err
 	}

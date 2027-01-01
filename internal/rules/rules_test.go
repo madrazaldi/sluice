@@ -43,7 +43,7 @@ func TestNormalizeSite(t *testing.T) {
 
 type tc struct {
 	host   string
-	tunnel bool
+	bypass bool
 }
 
 var decideTests = []struct {
@@ -53,30 +53,29 @@ var decideTests = []struct {
 	cases []tc
 }{
 	{"include", Include, List{Sites: []string{"example.com", "*.subs.net", "=exact.org", "tailscale.com", "bücher.example"}}, []tc{
-		{"example.com", true}, {"EXAMPLE.com.", true}, {"a.b.example.com", true},
-		{"notexample.com", false}, {"example.com.evil.org", false},
-		{"subs.net", false}, {"x.subs.net", true},
-		{"exact.org", true}, {"www.exact.org", false},
-		{"login.tailscale.com", true}, {"xn--bcher-kva.example", true},
-		{"constructor.com", false}, {"__proto__.net", false},
-		{"8.8.8.8", false}, {"2606:4700::1", false}, {"localhost", false},
+		{"example.com", false}, {"EXAMPLE.com.", false}, {"a.b.example.com", false},
+		{"notexample.com", true}, {"example.com.evil.org", true},
+		{"subs.net", true}, {"x.subs.net", false},
+		{"exact.org", false}, {"www.exact.org", true},
+		{"login.tailscale.com", false}, {"xn--bcher-kva.example", false},
+		{"constructor.com", true}, {"__proto__.net", true},
+		{"8.8.8.8", true}, {"2606:4700::1", true}, {"localhost", false},
 	}},
-	{"include empty", Include, List{}, []tc{{"example.com", false}}},
+	{"include empty", Include, List{}, []tc{{"example.com", true}}},
 	{"exclude", Exclude, List{Sites: []string{"example.com", "*.subs.net", "=exact.org"}}, []tc{
-		{"example.com", false}, {"www.example.com", false}, {"notexample.com", true},
-		{"subs.net", true}, {"x.subs.net", false}, {"exact.org", false}, {"www.exact.org", true},
-		{"anything.test.org", true}, {"constructor.com", true},
-		// Never tunneled.
+		{"example.com", true}, {"www.example.com", true}, {"notexample.com", false},
+		{"subs.net", false}, {"x.subs.net", true}, {"exact.org", true}, {"www.exact.org", false},
+		{"anything.test.org", false}, {"constructor.com", false},
+		// Left to the system.
 		{"printer", false}, {"nas.local", false}, {"host.tailnet.ts.net", false}, {"a.home.arpa", false},
-		{"controlplane.tailscale.com", false}, {"derp1.tailscale.com", false}, {"nottailscale.com", true},
 		// IP literals.
-		{"8.8.8.8", true}, {"1.1.1.1", true}, {"99.255.0.1", true}, {"128.0.0.1", true}, {"172.32.0.1", true},
+		{"8.8.8.8", false}, {"1.1.1.1", false}, {"99.255.0.1", false}, {"128.0.0.1", false}, {"172.32.0.1", false},
 		{"127.0.0.1", false}, {"10.1.2.3", false}, {"172.16.0.1", false}, {"172.31.255.255", false},
 		{"192.168.1.1", false}, {"169.254.1.1", false}, {"0.0.0.0", false}, {"224.0.0.251", false},
-		{"100.64.0.1", false}, {"100.127.1.1", false}, {"100.128.0.1", true}, {"100.63.0.1", true},
-		{"[2606:4700::1]", true}, {"2606:4700::1", true}, {"::1", false}, {"[::1]", false},
-		{"fd7a:115c:a1e0::1", false}, {"fe80::1", false}, {"ff02::fb", false}, {"fec0::1", true},
-		{"::ffff:10.0.0.1", false}, {"::ffff:8.8.8.8", true}, {"::ffff:a00:1", false}, {"::ffff:808:808", true},
+		{"100.64.0.1", false}, {"100.127.1.1", false}, {"100.128.0.1", false}, {"100.63.0.1", false},
+		{"[2606:4700::1]", false}, {"2606:4700::1", false}, {"::1", false}, {"[::1]", false},
+		{"fd7a:115c:a1e0::1", false}, {"fe80::1", false}, {"ff02::fb", false}, {"fec0::1", false},
+		{"::ffff:10.0.0.1", false}, {"::ffff:8.8.8.8", false}, {"::ffff:a00:1", false}, {"::ffff:808:808", false},
 	}},
 }
 
@@ -115,21 +114,21 @@ func TestModesMirror(t *testing.T) {
 		{"9.9.9.9", other, false},
 	} {
 		app := func() App { return App{Paths: []string{c.app}} }
-		if got := in.Decide(c.host, app); got.Tunnel != c.listed {
+		if got := in.Decide(c.host, app); got.Bypass == c.listed {
 			t.Errorf("include: %s from %s: %+v", c.host, c.app, got)
 		}
-		if got := ex.Decide(c.host, app); got.Tunnel == c.listed {
+		if got := ex.Decide(c.host, app); got.Bypass != c.listed {
 			t.Errorf("exclude: %s from %s: %+v", c.host, c.app, got)
 		}
 	}
 	unknown := func() App { return App{} }
 	for _, s := range []*Set{in, ex} {
-		if !s.Decide("other.org", unknown).Tunnel {
-			t.Errorf("%s: unidentified app must be tunneled when app rules exist", s.mode)
+		if s.Decide("other.org", unknown).Bypass {
+			t.Errorf("%s: unidentified app must not bypass the exit node when app rules exist", s.mode)
 		}
 		for _, h := range []string{"127.0.0.1", "nas.local", "100.100.1.1", "h.x.ts.net"} {
-			if s.Decide(h, func() App { return App{Paths: []string{"/usr/bin/listed"}} }).Tunnel {
-				t.Errorf("%s: %s must be direct even for listed apps", s.mode, h)
+			if s.Decide(h, func() App { return App{Paths: []string{"/usr/bin/listed"}} }).Bypass {
+				t.Errorf("%s: %s must be left to the system", s.mode, h)
 			}
 		}
 	}
@@ -157,8 +156,8 @@ func TestDecide(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, c := range tt.cases {
-			if got := s.Decide(c.host, nil); got.Tunnel != c.tunnel {
-				t.Errorf("%s: Decide(%q) = %+v; want tunnel=%v", tt.name, c.host, got, c.tunnel)
+			if got := s.Decide(c.host, nil); got.Bypass != c.bypass {
+				t.Errorf("%s: Decide(%q) = %+v; want bypass=%v", tt.name, c.host, got, c.bypass)
 			}
 		}
 	}
@@ -188,7 +187,7 @@ func TestPACAgreesWithDecide(t *testing.T) {
 		find := pacFunc(t, s)
 		for _, c := range tt.cases {
 			want := "DIRECT"
-			if c.tunnel {
+			if c.bypass {
 				want = "PROXY 127.0.0.1:1"
 			}
 			if got := find("https://"+c.host+"/", c.host); got != want {
@@ -198,9 +197,9 @@ func TestPACAgreesWithDecide(t *testing.T) {
 	}
 }
 
-// With app or IP rules the PAC file may defer to the proxy, but must never send
-// something direct that the proxy would have tunneled.
-func TestPACNeverBypassesProxy(t *testing.T) {
+// With app or IP rules the PAC file may defer to the proxy, but must never keep
+// something from it that should bypass the exit node.
+func TestPACNeverSkipsProxy(t *testing.T) {
 	lists := []List{listWithAll, {Sites: listWithAll.Sites}, {Apps: listWithAll.Apps}}
 	apps := [][]string{{"/usr/bin/listed"}, {"/usr/bin/other"}, nil}
 	for _, mode := range []Mode{Include, Exclude} {
@@ -219,7 +218,7 @@ func TestPACNeverBypassesProxy(t *testing.T) {
 			for _, h := range hosts {
 				for _, a := range apps {
 					d := s.Decide(h, func() App { return App{Paths: a} })
-					if d.Tunnel && find("https://"+h+"/", h) == "DIRECT" {
+					if d.Bypass && find("https://"+h+"/", h) == "DIRECT" {
 						t.Errorf("%s %v: PAC sends %q from %v direct; proxy says %+v", mode, list, h, a, d)
 					}
 				}

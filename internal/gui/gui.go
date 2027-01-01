@@ -11,11 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/madrazaldi/sluice/internal/browser"
-	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/rules"
-	"github.com/madrazaldi/sluice/internal/tunnel"
+	"github.com/madrazaldi/sluice/internal/tailnet"
 
 	shirei "go.hasen.dev/shirei"
 	"go.hasen.dev/shirei/app"
@@ -53,9 +51,7 @@ type view struct {
 	err             string // any other failed command
 
 	apps    []string // running programs
-	country string   // bound to the selects
-	city    string
-	enabled bool
+	enabled bool     // bound to the controls
 	mode    rules.Mode
 }
 
@@ -110,7 +106,7 @@ func (v *view) set(s ipc.State) {
 		v.refreshApps()
 	}
 	v.s = s
-	v.enabled, v.mode, v.country, v.city = s.Enabled, s.Mode, s.Exit.Country, s.Exit.City
+	v.enabled, v.mode = s.Enabled, s.Mode
 }
 
 // do runs a command without blocking the UI. done gets the error text, or "".
@@ -157,7 +153,7 @@ func (v *view) frame() {
 		}
 		v.header()
 		v.notices()
-		for _, section := range []func(){v.location, v.modePicker, v.sites, v.appList} {
+		for _, section := range []func(){v.modePicker, v.sites, v.appList} {
 			Container(Attrs(Expand, MaxWidth(contentWidth()), Gap(8)), section)
 		}
 		v.footer()
@@ -171,17 +167,20 @@ func (v *view) header() {
 		switch {
 		case !ok:
 			tone, icon = ToneWarning, IcoShieldAlert
-		case v.s.Enabled:
+		case v.s.Splitting():
 			tone, icon = ToneSuccess, IcoShieldCheck
 		}
 		Container(Attrs(UseTone(tone), Corners(10), Pad(9)), func() { Icon(icon, FontSize(22)) })
 		Container(Attrs(Gap(2), Grow(1)), func() {
 			Label(text, FontSize(17), FontWeight(WeightSemibold))
-			if v.s.Enabled && v.s.Tunnel.ExitIP != "" {
-				Label("Exit address "+v.s.Tunnel.ExitIP+" · "+v.s.Tunnel.Server, FontSize(12), MutedText)
-			} else {
-				Label("Split tunneling through Mullvad", FontSize(12), MutedText)
+			sub := "Split tunneling for Tailscale exit nodes"
+			if t := v.s.Tailscale; v.s.Splitting() {
+				sub = "Exit node: " + t.Exit
+				if t.Country != "" {
+					sub += " · " + t.City + ", " + t.Country
+				}
 			}
+			Label(sub, FontSize(12), MutedText)
 		})
 		was := v.enabled
 		NextAccessName("enabled")
@@ -193,67 +192,38 @@ func (v *view) header() {
 	})
 }
 
-func notice(tone ToneRole, icon IconGlyph, title, text string) {
-	noticeWith(tone, icon, title, text, "", nil)
-}
-
 // contentWidth is the width between the window's margins. Shirei wraps text only
 // at an explicit maximum width.
 func contentWidth() float32 { return GetHost().WindowSize[0] - 2*margin }
 
-func noticeWith(tone ToneRole, icon IconGlyph, title, text, button string, fn func()) {
+func notice(tone ToneRole, icon IconGlyph, title, text string) {
 	Container(Attrs(UseTone(tone), Expand, Row, Gap(10), Pad(12), Corners(8), BorderWidth(1)), func() {
 		Icon(icon, FontSize(16))
 		Container(Attrs(Gap(6), Grow(1), MaxWidth(contentWidth()-60)), func() {
 			Label(title, FontWeight(WeightSemibold))
 			Label(text, FontSize(12))
-			if button != "" {
-				NextAccessName("notice_action")
-				if CtrlButton(NoIcon, button, true) {
-					fn()
-				}
-			}
 		})
 	})
 }
 
-func (v *view) open(url string) func() {
-	return func() {
-		if err := browser.Open(url); err != nil {
-			v.err = err.Error()
-		}
-	}
-}
-
 func (v *view) notices() {
-	t := v.s.Tunnel
-	switch t.Phase {
-	case tunnel.NeedsLogin:
-		text := "sluice joins your tailnet as a device of its own, next to the Tailscale app."
-		if v.s.SystemProxy.Active {
-			text += " Traffic is blocked until you do; if the sign-in page does not load, turn split tunneling off first."
-		}
-		if t.AuthURL == "" {
-			notice(ToneWarning, IcoLogIn, "Preparing sign-in…", text)
-		} else {
-			noticeWith(ToneWarning, IcoLogIn, "Sign in to Tailscale", text, "Open sign-in page", v.open(t.AuthURL))
-		}
-	case tunnel.NeedsApproval:
-		noticeWith(ToneWarning, IcoLogIn, "Waiting for approval",
-			"Your tailnet requires an admin to approve new devices.", "Open admin console", v.open(ipc.MachinesURL))
-	case tunnel.NoMullvad:
-		noticeWith(ToneWarning, IcoShieldAlert, "This device has no Mullvad access",
-			"An admin needs to add \""+t.Node+"\" to Mullvad VPN in the general settings of the Tailscale admin console, "+
-				"or give it the \"mullvad\" node attribute in the policy file. Each device uses a Mullvad device slot.",
-			"Show instructions", v.open(ipc.MullvadHelpURL))
-	case tunnel.Connecting:
-		if t.Error != "" && v.s.Enabled {
-			notice(ToneWarning, IcoCircleAlert, "Connecting to "+t.Server, t.Error+". Tunneled traffic is blocked meanwhile.")
-		}
-	case tunnel.Starting:
-		if t.Error != "" {
-			notice(ToneWarning, IcoCircleAlert, "Tailscale is starting", t.Error)
-		}
+	switch t := v.s.Tailscale; {
+	case t.Phase == tailnet.Unavailable:
+		notice(ToneWarning, IcoCircleAlert, "Cannot reach Tailscale",
+			"sluice works together with the Tailscale app. Install or start it, and connect.")
+	case !v.s.Enabled:
+	case t.Phase == tailnet.NoExit && t.OffersExit:
+		notice(ToneNeutral, IcoInfo, "This computer offers itself as an exit node",
+			"Tailscale does not let it use another exit node at the same time. To use one, stop offering this computer first.")
+	case t.Phase == tailnet.NoExit, t.Phase == tailnet.Disconnected:
+		notice(ToneNeutral, IcoInfo, "Nothing to split right now",
+			"Choose an exit node in Tailscale, such as a Mullvad location. Your lists apply as soon as it is on.")
+	case t.Offline:
+		notice(ToneWarning, IcoCircleAlert, "The exit node is not responding",
+			"Choose another one in Tailscale. Connections around the exit node still work.")
+	}
+	if v.s.Splitting() && v.s.Problem != "" {
+		notice(ToneDanger, IcoCircleAlert, "Connections cannot go around the exit node", v.s.Problem)
 	}
 	if v.s.Enabled && v.s.SystemProxy.Error != "" {
 		notice(ToneDanger, IcoCircleAlert, "The system proxy settings could not be changed", v.s.SystemProxy.Error)
@@ -275,45 +245,6 @@ func heading(title, hint string) {
 	})
 }
 
-func (v *view) location() {
-	countries := []SelectOption[string]{{Value: "", Label: "Automatic (nearest)"}}
-	cities := []SelectOption[string]{{Value: "", Label: "Any city"}}
-	known := v.country == ""
-	for _, l := range v.s.Locations {
-		countries = append(countries, SelectOption[string]{Value: l.Code, Label: l.Name})
-		if l.Code == v.country {
-			known = true
-			for _, c := range l.Cities {
-				cities = append(cities, SelectOption[string]{Value: c.Code, Label: c.Name})
-			}
-		}
-	}
-	if !known {
-		countries = append(countries, SelectOption[string]{Value: v.country, Label: v.country})
-	}
-	heading("Exit location", "")
-	Container(Attrs(Row, Expand, Gap(10)), func() {
-		half := Attrs(Grow(1), ExtrinsicWidth)
-		Container(half, func() {
-			NextAccessName("country")
-			if SelectExt(&v.country, countries, SelectAttrs{Expand: true, Filterable: true}) {
-				v.city = ""
-				v.setExit()
-			}
-		})
-		Container(half, func() {
-			NextAccessName("city")
-			if SelectExt(&v.city, cities, SelectAttrs{Expand: true, Filterable: true, Disabled: v.country == ""}) {
-				v.setExit()
-			}
-		})
-	})
-}
-
-func (v *view) setExit() {
-	v.do(ipc.Command{Op: ipc.OpExit, Exit: config.Exit{Country: v.country, City: v.city}}, v.setErr)
-}
-
 func (v *view) modePicker() {
 	heading("Mode", "")
 	attrs := DefaultSegmentedControlAttrs()
@@ -326,9 +257,9 @@ func (v *view) modePicker() {
 		v.site, v.app, v.siteErr, v.appErr = "", "", "", ""
 		v.do(ipc.Command{Op: ipc.OpMode, Mode: v.mode}, v.setErr)
 	}
-	text := "Only the sites and apps below go through Mullvad. Everything else connects directly."
+	text := "Only the sites and apps below use the exit node, plus apps that ignore the system proxy settings."
 	if v.mode == rules.Exclude {
-		text = "Everything goes through Mullvad. Only the sites and apps below connect directly."
+		text = "Everything uses the exit node, except the sites and apps below."
 	}
 	Label(text, FontSize(12), MutedText)
 }

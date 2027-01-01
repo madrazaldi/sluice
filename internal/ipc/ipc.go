@@ -16,30 +16,23 @@ import (
 	"strings"
 	"time"
 
-	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/rules"
-	"github.com/madrazaldi/sluice/internal/tunnel"
+	"github.com/madrazaldi/sluice/internal/tailnet"
 )
 
 // SocketName is the socket's name in the config directory.
 const SocketName = "sluice.sock"
 
-// Pages that help the user with the steps sluice cannot do itself.
-const (
-	MullvadHelpURL = "https://tailscale.com/kb/1258/mullvad-exit-nodes"
-	MachinesURL    = "https://login.tailscale.com/admin/machines"
-)
-
 // State is everything a user interface shows.
 type State struct {
-	Rev       uint64            `json:"rev"` // changes whenever anything else does
-	Enabled   bool              `json:"enabled"`
-	Mode      rules.Mode        `json:"mode"`
-	Include   rules.List        `json:"include"`
-	Exclude   rules.List        `json:"exclude"`
-	Exit      config.Exit       `json:"exit"`
-	Locations []tunnel.Location `json:"locations"`
-	Tunnel    tunnel.Status     `json:"tunnel"`
+	Rev       uint64         `json:"rev"` // changes whenever anything else does
+	Enabled   bool           `json:"enabled"`
+	Mode      rules.Mode     `json:"mode"`
+	Include   rules.List     `json:"include"`
+	Exclude   rules.List     `json:"exclude"`
+	Tailscale tailnet.Status `json:"tailscale"`
+	// Problem is why connections cannot go around the exit node, if they can't.
+	Problem string `json:"problem,omitempty"`
 	// SystemProxy describes what was done to the OS settings.
 	SystemProxy SystemProxy `json:"system_proxy"`
 	ProxyAddr   string      `json:"proxy_addr"`
@@ -60,47 +53,45 @@ func (s *State) List() rules.List {
 	return s.Include
 }
 
-// Summary describes the state in a few words. ok is false if the user has to do
-// something or traffic is blocked.
+// Splitting reports whether traffic is being split right now.
+func (s *State) Splitting() bool { return s.Enabled && s.Tailscale.Phase == tailnet.Active }
+
+// Summary describes the state in a few words. ok is false if something needs
+// the user's attention.
 func (s *State) Summary() (text string, ok bool) {
-	t := s.Tunnel
-	switch t.Phase {
-	case tunnel.NeedsLogin:
-		return "Sign in to Tailscale", false
-	case tunnel.NeedsApproval:
-		return "Waiting for device approval", false
-	case tunnel.NoMullvad:
-		return "No Mullvad access", false
-	case tunnel.NoExit:
-		return "No server available in this location", false
-	}
-	if !s.Enabled {
-		return "Off", true
-	}
+	t := s.Tailscale
 	switch {
-	case t.Phase != tunnel.Connected:
-		return "Connecting…", false
+	case t.Phase == tailnet.Unavailable:
+		return "Tailscale is not running", false
+	case !s.Enabled:
+		return "Off", true
+	case t.Phase == tailnet.Disconnected:
+		return "Tailscale is disconnected", true
+	case t.Phase == tailnet.NoExit:
+		return "No exit node in use", true
+	case s.Problem != "":
+		return "Cannot go around the exit node", false
 	case s.SystemProxy.Error != "":
 		return "System proxy could not be set", false
+	case t.Offline:
+		return "Exit node is not responding", false
 	}
-	return "Connected · " + t.City, true
+	return "Splitting · " + t.Place(), true
 }
 
 // Command changes the state. Op selects which other fields are used.
 type Command struct {
 	Op string `json:"op"`
 
-	Enabled bool        `json:"enabled,omitempty"` // OpEnable
-	Mode    rules.Mode  `json:"mode,omitempty"`    // OpMode, OpAdd, OpRemove
-	Exit    config.Exit `json:"exit,omitzero"`     // OpExit
-	Kind    string      `json:"kind,omitempty"`    // OpAdd, OpRemove
-	Value   string      `json:"value,omitempty"`   // OpAdd, OpRemove
+	Enabled bool       `json:"enabled,omitempty"` // OpEnable
+	Mode    rules.Mode `json:"mode,omitempty"`    // OpMode, OpAdd, OpRemove
+	Kind    string     `json:"kind,omitempty"`    // OpAdd, OpRemove
+	Value   string     `json:"value,omitempty"`   // OpAdd, OpRemove
 }
 
 const (
 	OpEnable   = "enable"
 	OpMode     = "mode"
-	OpExit     = "exit"
 	OpAdd      = "add"
 	OpRemove   = "remove"
 	OpSettings = "settings" // open the settings window

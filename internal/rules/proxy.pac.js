@@ -42,10 +42,9 @@ function localV6(h) {
 
 function FindProxyForURL(url, host) {
   var h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  var ask = S.exclude || S.apps; // the default is tunneled, or up to the proxy
-  if (h.indexOf(":") >= 0) return (ask || S.nets) && !localV6(h) ? S.proxy : "DIRECT";
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return (ask || S.nets) && !localV4(h) ? S.proxy : "DIRECT";
-  if (h.indexOf(".") < 0 || suffix(h, S.local)) return "DIRECT";
-  if (!S.exclude) return ask || matches(h) ? S.proxy : "DIRECT";
-  return matches(h) || suffix(h, S.control) ? "DIRECT" : S.proxy;
+  var v6 = h.indexOf(":") >= 0, v4 = /^\d+\.\d+\.\d+\.\d+$/.test(h);
+  if (v6 ? localV6(h) : v4 ? localV4(h) : h.indexOf(".") < 0 || suffix(h, S.local)) return "DIRECT";
+  var rest = !S.exclude || S.apps ? S.proxy : "DIRECT"; // not listed, or up to the proxy
+  if (v6 || v4) return S.nets ? S.proxy : rest;
+  return matches(h) ? (S.exclude ? S.proxy : "DIRECT") : rest;
 }

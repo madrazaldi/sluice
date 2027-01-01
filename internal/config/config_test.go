@@ -14,12 +14,12 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Get(); got.Mode != rules.Include || got.Enabled {
+	if got := s.Get(); got.Mode != rules.Exclude || !got.Enabled {
 		t.Errorf("unexpected defaults: %+v", got)
 	}
 	if _, err := s.Update(func(c *Config) error {
 		c.Include.Sites = append(c.Include.Sites, "example.com")
-		c.Exit = Exit{"CH", "ZRH"}
+		c.Mode = rules.Include
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := again.Get(); len(got.Include.Sites) != 1 || got.Exit.City != "ZRH" {
+	if got := again.Get(); len(got.Include.Sites) != 1 || got.Mode != rules.Include {
 		t.Errorf("not persisted: %+v", got)
 	}
 	if s.Token("ui") != again.Token("ui") || s.Token("ui") == s.Token("pac") {
@@ -55,7 +55,7 @@ func TestInvalidUpdateIsRejected(t *testing.T) {
 			t.Errorf("%s: want error", name)
 		}
 	}
-	if got := s.Get(); len(got.Include.Sites) != 0 || got.Mode != rules.Include {
+	if got := s.Get(); len(got.Include.Sites) != 0 || got.Mode != rules.Exclude {
 		t.Errorf("rejected update was installed: %+v", got)
 	}
 }

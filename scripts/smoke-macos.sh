@@ -1,7 +1,7 @@
 #!/bin/sh
 # Launches dist/sluice.app with a throwaway config and checks that the main
 # process, the settings window and shutdown work. The system proxy settings stay
-# as they are, because sluice does not touch them before it has been signed in.
+# as they are, because there is no Tailscale with an exit node.
 set -eu
 cd "$(dirname "$0")/.."
 SLUICE_DIR="$(mktemp -d)"
@@ -13,7 +13,7 @@ pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
 ready=
 for _ in $(seq 30); do
-	if "$bin" status 2>/dev/null | grep -q "Sign in to Tailscale"; then
+	if "$bin" status 2>/dev/null | grep -q "Tailscale is not running"; then
 		ready=1
 		break
 	fi
@@ -21,11 +21,11 @@ for _ in $(seq 30); do
 done
 if [ -z "$ready" ]; then
 	echo "not ready"
-	grep -v login.tailscale.com "$SLUICE_DIR/log" # it contains a sign-in link
+	cat "$SLUICE_DIR/log"
 	exit 1
 fi
 "$bin" add site example.com | grep "sites:.*example.com"
-"$bin" mode exclude | grep "mode:.*exclude"
+"$bin" mode include | grep "mode:.*include"
 "$bin" # a second launch opens the settings window
 sleep 6
 pgrep -f "MacOS/sluice settings" > /dev/null || { echo "no settings window"; exit 1; }

@@ -36,15 +36,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// fakeTunnel answers DNS with a fixed address and sends the rest to a local
+// fakeNetwork answers DNS with a fixed address and sends the rest to a local
 // web server, recording every destination.
-type fakeTunnel struct {
+type fakeNetwork struct {
 	web string
 	mu  sync.Mutex
 	got []string
 }
 
-func (f *fakeTunnel) dial(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error) {
+func (f *fakeNetwork) dial(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error) {
 	f.mu.Lock()
 	f.got = append(f.got, network+" "+addr.String())
 	f.mu.Unlock()
@@ -99,7 +99,7 @@ func TestSandbox(t *testing.T) {
 		io.WriteString(w, strings.Repeat("x", 3<<20))
 	}))
 	defer web.Close()
-	f := &fakeTunnel{web: web.Listener.Addr().String()}
+	f := &fakeNetwork{web: web.Listener.Addr().String()}
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -121,15 +121,15 @@ func TestSandbox(t *testing.T) {
 		return string(out), err
 	}
 
-	// A name only the tunnel's DNS knows, resolved by libc, and a big download.
-	out, err := run(curl, "-sS", "-m", "15", "http://only-in-tunnel.example/")
+	// A name only the fake DNS knows, resolved by libc, and a big download.
+	out, err := run(curl, "-sS", "-m", "15", "http://only-in-sandbox.example/")
 	if err != nil || len(out) != 3<<20 {
 		t.Fatalf("download: %d bytes, %v", len(out), err)
 	}
 	f.mu.Lock()
 	got := strings.Join(f.got, "\n")
 	f.mu.Unlock()
-	if !strings.Contains(got, "udp 10.64.0.1:53") || !strings.Contains(got, "tcp 203.0.113.7:80") {
+	if !strings.Contains(got, "udp 10.111.0.1:53") || !strings.Contains(got, "tcp 203.0.113.7:80") {
 		t.Errorf("destinations: %s", got)
 	}
 	// The host's loopback and refused destinations are out of reach.

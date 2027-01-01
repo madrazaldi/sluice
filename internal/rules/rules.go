@@ -1,8 +1,8 @@
-// Package rules decides which traffic goes through Mullvad.
+// Package rules decides which traffic goes around Tailscale's exit node.
 //
 // A [List] names sites (domains and IP ranges) and apps. In [Include] mode only
-// traffic matching the list is tunneled; in [Exclude] mode everything except
-// matching traffic is. The list means the same thing in both modes.
+// traffic matching the list uses the exit node; in [Exclude] mode everything
+// except matching traffic does. The list means the same thing in both modes.
 //
 // The same rule set is evaluated in two places: in Go, by the local proxy, and
 // in JavaScript, by the generated PAC file that browsers run. [Set.Decide] is
@@ -25,9 +25,9 @@ import (
 type Mode string
 
 const (
-	// Include routes only what is listed through Mullvad.
+	// Include sends only what is listed through the exit node.
 	Include Mode = "include"
-	// Exclude routes everything except what is listed through Mullvad.
+	// Exclude sends everything except what is listed through the exit node.
 	Exclude Mode = "exclude"
 )
 
@@ -49,16 +49,15 @@ type App struct {
 
 // Decision is the outcome for one connection.
 type Decision struct {
-	Tunnel bool   // true: through Mullvad; false: direct
+	// Bypass means around the exit node. Otherwise the system decides, which
+	// means the exit node for everything on the internet.
+	Bypass bool
 	Reason string // short, human readable
 }
 
-// localSuffixes never make sense through a public VPN exit, in either mode.
+// localSuffixes are names of the local network or the tailnet. Those are left to
+// the system in either mode.
 var localSuffixes = []string{"localhost", "local", "lan", "internal", "home.arpa", "ts.net"}
-
-// controlSuffixes are direct in Exclude mode unless a rule says otherwise: both
-// the Tailscale app and sluice itself need them to (re)establish connectivity.
-var controlSuffixes = []string{"tailscale.com", "tailscale.io"}
 
 // Set is an immutable, compiled rule set.
 type Set struct {
@@ -86,7 +85,7 @@ func NormalizeSite(in string) (string, error) {
 	}
 	if net, ok := parseNet(s); ok {
 		if !IsPublic(net.Addr()) {
-			return "", fmt.Errorf("%s is a local or tailnet address; those always go direct", in)
+			return "", fmt.Errorf("%s is a local or tailnet address; those are not affected", in)
 		}
 		if net.IsSingleIP() {
 			return net.Addr().String(), nil
@@ -307,14 +306,11 @@ func (s *Set) Decide(host string, app func() App) Decision {
 	if rule, ok := s.match(h); ok {
 		return s.listed(rule)
 	}
-	if s.mode == Exclude && hasSuffix(h, controlSuffixes) {
-		return Decision{false, "needed by Tailscale"}
-	}
 	return s.decideApp(app)
 }
 
 func (s *Set) listed(rule string) Decision {
-	return Decision{s.mode == Include, "listed: " + rule}
+	return Decision{s.mode == Exclude, "listed: " + rule}
 }
 
 func (s *Set) decideApp(app func() App) Decision {
@@ -324,11 +320,11 @@ func (s *Set) decideApp(app func() App) Decision {
 			return s.listed(rule)
 		}
 		if len(a.Paths) == 0 {
-			// It might be a listed app. Tunneling is the side to err on.
-			return Decision{true, "app could not be identified"}
+			// It might be one that must not bypass the exit node.
+			return Decision{false, "app could not be identified"}
 		}
 	}
-	return Decision{s.mode == Exclude, "not listed"}
+	return Decision{s.mode == Include, "not listed"}
 }
 
 var nonPublic = func() (out []netip.Prefix) {

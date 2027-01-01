@@ -22,5 +22,5 @@ install-linux: build
 	install -D dist/sluice $(HOME)/.local/bin/sluice
 	mkdir -p $(HOME)/.local/share/icons/hicolor/256x256/apps $(HOME)/.local/share/applications
 	go run ./scripts/icon $(HOME)/.local/share/icons/hicolor/256x256/apps/sluice.png
-	printf '[Desktop Entry]\nType=Application\nName=sluice\nComment=Split tunneling through Mullvad\nExec=%s\nIcon=sluice\nCategories=Network;\n' \
+	printf '[Desktop Entry]\nType=Application\nName=sluice\nComment=Split tunneling for Tailscale exit nodes\nExec=%s\nIcon=sluice\nCategories=Network;\n' \
 		'$(HOME)/.local/bin/sluice' > $(HOME)/.local/share/applications/sluice.desktop

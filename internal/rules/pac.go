@@ -9,15 +9,14 @@ import (
 //go:embed proxy.pac.js
 var pacTemplate []byte
 
-// PAC renders the rule set as a proxy auto-config script that sends tunneled
-// hosts to proxyAddr (host:port) and everything else direct.
+// PAC renders the rule set as a proxy auto-config script. It sends hosts that
+// bypass the exit node to proxyAddr (host:port). For everything else it answers
+// DIRECT, which leads to the exit node like any other connection.
 //
 // A PAC file sees neither the app nor IP ranges, so connections that depend on
 // those are sent to the proxy, which then decides with [Set.Decide]. The script
-// may therefore answer PROXY for direct traffic, but never the reverse.
-//
-// There is deliberately no "; DIRECT" fallback on the proxy branch: if the
-// proxy is unavailable, tunneled hosts must fail rather than leak.
+// may therefore answer PROXY for hosts that do not bypass the exit node, but
+// never the reverse.
 func (s *Set) PAC(proxyAddr string) []byte {
 	data, err := json.Marshal(map[string]any{
 		"proxy":   "PROXY " + proxyAddr,
@@ -28,7 +27,6 @@ func (s *Set) PAC(proxyAddr string) []byte {
 		"subs":    s.subs,
 		"exact":   s.exact,
 		"local":   localSuffixes,
-		"control": controlSuffixes,
 	})
 	if err != nil {
 		panic(err) // only strings and bools; cannot fail

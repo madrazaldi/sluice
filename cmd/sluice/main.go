@@ -1,5 +1,5 @@
-// Command sluice routes chosen apps and sites through Mullvad, using Tailscale's
-// Mullvad add-on, while the regular Tailscale app keeps doing its job.
+// Command sluice adds split tunneling to Tailscale's exit nodes: chosen apps and
+// sites go around the exit node, or are the only ones to use it.
 package main
 
 import (
@@ -23,10 +23,10 @@ import (
 	"github.com/madrazaldi/sluice/internal/rules"
 	"github.com/madrazaldi/sluice/internal/sandbox"
 	"github.com/madrazaldi/sluice/internal/tray"
-	"github.com/madrazaldi/sluice/internal/tunnel"
 )
 
-const usage = `sluice routes chosen apps and sites through Mullvad, next to Tailscale.
+const usage = `sluice splits traffic between Tailscale's exit node and your normal connection.
+Connect and choose the exit node in Tailscale.
 
 Usage:
   sluice                         start with a menu bar / tray icon
@@ -35,16 +35,15 @@ Usage:
 
   sluice status                  show the current state
   sluice on | off                turn split tunneling on or off
-  sluice mode include|exclude    only listed items use Mullvad, or all but them
-  sluice exit [COUNTRY [CITY]]   choose the exit by code, e.g. "ch zrh"
+  sluice mode include|exclude    only listed items use the exit node, or all but them
   sluice add site|app VALUE      add to the active mode's list
   sluice remove site|app VALUE   remove from it
   sluice run [--proxy] -- COMMAND [ARGS...]
-                                 run a program with all its traffic in the tunnel
+                                 run a program around the exit node, whatever the rules
   sluice quit                    stop the running instance
   sluice version
 
-"sluice run" confines the program to the tunnel on Linux. On macOS, and with
+"sluice run" covers all of the program's traffic on Linux. On macOS, and with
 --proxy, it only sets proxy environment variables, which the program may ignore.
 `
 
@@ -112,11 +111,6 @@ func run(args []string) (int, error) {
 			return 2, err
 		}
 		return do(ipc.Command{Op: ipc.OpMode, Mode: rules.Mode(args[0])})
-	case "exit":
-		if err := argn(0, 2); err != nil {
-			return 2, err
-		}
-		return setExit(c, do, args)
 	case "add", "remove":
 		if err := argn(2, 2); err != nil {
 			return 2, err
@@ -190,17 +184,16 @@ func status(c *ipc.Client) (ipc.State, error) {
 func printState(s *ipc.State) {
 	text, _ := s.Summary()
 	fmt.Println(text)
-	t := s.Tunnel
-	switch {
-	case t.Phase == tunnel.NeedsLogin && t.AuthURL != "":
-		fmt.Println("  sign in:     ", t.AuthURL)
-	case t.Phase == tunnel.NoMullvad:
-		fmt.Printf("  the device %q needs Mullvad access: %s\n", t.Node, ipc.MullvadHelpURL)
-	case t.Server != "":
-		fmt.Printf("  exit:         %s, %s (%s) %s\n", t.City, t.Country, t.Server, t.ExitIP)
-	}
-	if t.Error != "" {
+	switch t := s.Tailscale; {
+	case t.Exit != "":
+		fmt.Println("  exit node:   ", strings.TrimSuffix(t.Exit+", "+t.City+", "+t.Country, ", , "))
+	case t.Error != "":
 		fmt.Println("  error:       ", t.Error)
+	case t.OffersExit:
+		fmt.Println("  note:         this computer offers itself as an exit node, so it cannot use one")
+	}
+	if s.Problem != "" {
+		fmt.Println("  problem:     ", s.Problem)
 	}
 	fmt.Println("  mode:        ", s.Mode)
 	l := s.List()
@@ -219,40 +212,6 @@ func printState(s *ipc.State) {
 	fmt.Println("  proxy:       ", s.ProxyAddr)
 }
 
-func setExit(c *ipc.Client, do func(ipc.Command) (int, error), args []string) (int, error) {
-	var e config.Exit
-	if len(args) > 0 {
-		e.Country = strings.ToUpper(args[0])
-	}
-	if len(args) > 1 {
-		e.City = strings.ToUpper(args[1])
-	}
-	s, err := status(c)
-	if err != nil {
-		return 1, err
-	}
-	if len(s.Locations) > 0 && e.Country != "" {
-		ok := false
-		var valid []string
-		for _, l := range s.Locations {
-			if l.Code != e.Country {
-				valid = append(valid, l.Code)
-				continue
-			}
-			valid, ok = nil, e.City == ""
-			for _, city := range l.Cities {
-				ok = ok || city.Code == e.City
-				valid = append(valid, city.Code)
-			}
-			break
-		}
-		if !ok {
-			return 1, fmt.Errorf("no such location; try one of: %s", strings.Join(valid, " "))
-		}
-	}
-	return do(ipc.Command{Op: ipc.OpExit, Exit: e})
-}
-
 func runProgram(dir string, c *ipc.Client, args []string) (int, error) {
 	viaEnv := !sandbox.Supported
 	if len(args) > 0 && args[0] == "--proxy" {
@@ -267,13 +226,6 @@ func runProgram(dir string, c *ipc.Client, args []string) (int, error) {
 	s, err := status(c)
 	if err != nil {
 		return 1, err
-	}
-	if s.Tunnel.Phase != tunnel.Connected {
-		text, _ := s.Summary()
-		if text == "Off" { // the switch does not matter here
-			text = "connecting"
-		}
-		return 1, fmt.Errorf("the tunnel is not ready: %s", text)
 	}
 	if !viaEnv {
 		return sandbox.Run(dir, args)

@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  TS_NO_LOGS_NO_SUPPORT: "true"
+  SLUICE_TEST_LIVE_BYPASS: "1"
 
 jobs:
   linux:

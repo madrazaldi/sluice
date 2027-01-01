@@ -1,5 +1,5 @@
-// Package app is the main process: it ties the config, tunnel, proxy and system
-// settings together and serves the user interfaces.
+// Package app is the main process: it ties the config, the state of Tailscale, the proxy
+// and the system settings together and serves the user interfaces.
 package app
 
 import (
@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/madrazaldi/sluice/internal/bypass"
 	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/proc"
@@ -27,19 +29,22 @@ import (
 	"github.com/madrazaldi/sluice/internal/rules"
 	"github.com/madrazaldi/sluice/internal/sandbox"
 	"github.com/madrazaldi/sluice/internal/sysproxy"
-	"github.com/madrazaldi/sluice/internal/tunnel"
+	"github.com/madrazaldi/sluice/internal/tailnet"
 	"golang.org/x/sys/unix"
 )
 
 // ErrRunning is returned by New if another instance uses the same directory.
 var ErrRunning = errors.New("sluice is already running")
 
-type tunneler interface {
-	Run(context.Context) error
-	Status() tunnel.Status
-	Locations() []tunnel.Location
-	Select(tunnel.Selection)
+type watcher interface {
+	Run(context.Context)
+	Status() tailnet.Status
+}
+
+type bypasser interface {
 	Dial(ctx context.Context, network, address string) (net.Conn, error)
+	DialAddr(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error)
+	Check() error
 }
 
 type systemProxy interface {
@@ -51,16 +56,19 @@ type systemProxy interface {
 type App struct {
 	store  *config.Store
 	lock   *os.File
-	tunnel tunneler
+	tail   watcher
+	bypass bypasser
 	proxy  *proxy.Server
 	sys    systemProxy
 	quit   context.CancelFunc
 
 	proxyLn net.Listener
 	ipcLn   net.Listener
-	sandbox sandbox.DialFunc
 
 	sync chan struct{}
+
+	applyMu sync.Mutex
+	applied *tailnet.Status // what the proxy was last set up for
 
 	mu      sync.Mutex
 	state   ipc.State
@@ -86,30 +94,24 @@ func New(dir string) (*App, error) {
 		return nil, ErrRunning
 	}
 	a := &App{store: store, lock: lock}
-	t := tunnel.New(tunnel.Options{
-		Dir:          store.Path("tailscale"),
-		Hostname:     store.Get().Hostname,
-		Logf:         log.Printf,
-		OnChange:     a.kick,
-		OnExitChange: func() { a.proxy.CloseTunneled() },
-	})
-	a.sandbox = t.DialAddr
-	if err := a.init(t, nil); err != nil {
+	w := tailnet.New(a.kick)
+	d := bypass.New(w.InternalName, w.InternalAddr, func() { a.proxy.CloseAll(true); a.kick() })
+	if err := a.init(w, d, nil); err != nil {
 		lock.Close()
 		return nil, err
 	}
 	return a, nil
 }
 
-func (a *App) init(t tunneler, sys systemProxy) (err error) {
+func (a *App) init(w watcher, d bypasser, sys systemProxy) (err error) {
 	cfg := a.store.Get()
-	a.tunnel = t
+	a.tail, a.bypass = w, d
 	a.sync = make(chan struct{}, 1)
 	a.changed = make(chan struct{})
 	a.pac = directPAC
 	a.proxy = &proxy.Server{
-		Tunnel: t.Dial,
-		Direct: (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+		Bypass: d.Dial,
+		System: (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
 		Lookup: proc.Lookup,
 		Token:  a.store.Token("proxy"),
 		PAC:    http.HandlerFunc(a.servePAC),
@@ -128,7 +130,7 @@ func (a *App) init(t tunneler, sys systemProxy) (err error) {
 		a.proxyLn.Close()
 		return err
 	}
-	a.applyConfig(cfg)
+	a.apply(cfg)
 	return os.Chmod(sock, 0o600)
 }
 
@@ -141,23 +143,17 @@ func (a *App) Run(ctx context.Context) error {
 	srv := &http.Server{Handler: a.handler()}
 	go func() { errs <- a.proxy.Serve(a.proxyLn) }()
 	go func() { errs <- srv.Serve(a.ipcLn) }()
-	tunnelDone := make(chan struct{})
-	go func() {
-		defer close(tunnelDone)
-		if err := a.tunnel.Run(ctx); err != nil {
-			errs <- err
-		}
-	}()
-	if sandbox.Supported && a.sandbox != nil {
+	go a.tail.Run(ctx)
+	if sandbox.Supported {
 		go func() {
-			if err := sandbox.Serve(ctx, a.store.Path(sandbox.SocketName), a.sandbox, log.Printf); err != nil {
+			if err := sandbox.Serve(ctx, a.store.Path(sandbox.SocketName), a.bypass.DialAddr, log.Printf); err != nil {
 				log.Printf("\"sluice run\" is unavailable: %v", err)
 			}
 		}()
 	}
 
 	a.kick()
-	tick := time.NewTicker(15 * time.Second) // new network services, new day
+	tick := time.NewTicker(15 * time.Second) // new network services
 	defer tick.Stop()
 	var err error
 loop:
@@ -181,7 +177,6 @@ loop:
 	a.quit()
 	a.proxyLn.Close()
 	srv.Close()
-	<-tunnelDone
 	return err
 }
 
@@ -195,11 +190,15 @@ func (a *App) kick() {
 	}
 }
 
-// applyConfig installs cfg in the proxy and tunnel.
-func (a *App) applyConfig(cfg config.Config) {
+// apply sets up the proxy for cfg and the current state of Tailscale, which it
+// returns. Without an exit node there is nothing to go around.
+func (a *App) apply(cfg config.Config) tailnet.Status {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	ts := a.tail.Status()
 	var set *rules.Set
 	pac := directPAC
-	if cfg.Enabled {
+	if cfg.Enabled && ts.Phase == tailnet.Active {
 		var err error
 		if set, err = rules.Compile(cfg.Mode, *cfg.List(cfg.Mode)); err != nil {
 			log.Panicf("config was validated: %v", err)
@@ -210,25 +209,20 @@ func (a *App) applyConfig(cfg config.Config) {
 	a.pac = pac
 	a.mu.Unlock()
 	a.proxy.SetRules(set)
-	a.tunnel.Select(tunnel.Selection{CountryCode: cfg.Exit.Country, CityCode: cfg.Exit.City})
+	if p := a.applied; p != nil && (p.Phase != ts.Phase || p.Exit != ts.Exit) {
+		a.proxy.CloseAll(false) // these were opened by way of the previous exit
+	}
+	a.applied = &ts
+	return ts
 }
 
 // reconcile brings the system proxy settings and the published state in line
-// with the config and the tunnel. Only Run calls it.
+// with the config and Tailscale. Only Run calls it.
 func (a *App) reconcile() {
 	cfg := a.store.Get()
-	ts := a.tunnel.Status()
-	if ts.Phase == tunnel.Connected && !cfg.Onboarded {
-		var err error
-		if cfg, err = a.store.Update(func(c *config.Config) error { c.Onboarded = true; return nil }); err != nil {
-			log.Print(err)
-		}
-	}
-	// Until the tunnel has worked once, capturing traffic would only block it,
-	// including the sign-in page. Afterwards it is captured at all times while
-	// enabled, so that nothing leaks when the tunnel is down.
+	ts := a.apply(cfg)
 	sp := ipc.SystemProxy{Managed: cfg.ManageSystemProxy}
-	if cfg.Enabled && cfg.ManageSystemProxy && cfg.Onboarded {
+	if cfg.Enabled && cfg.ManageSystemProxy && ts.Phase == tailnet.Active {
 		if err := a.sys.Engage(a.pacURL()); err != nil {
 			sp.Error = err.Error()
 			log.Printf("system proxy: %v", err)
@@ -239,15 +233,21 @@ func (a *App) reconcile() {
 		sp.Error = err.Error()
 		log.Printf("system proxy: %v", err)
 	}
-	a.publish(cfg, ts, sp)
+	problem := ""
+	if cfg.Enabled && ts.Phase == tailnet.Active {
+		if err := a.bypass.Check(); err != nil {
+			problem = err.Error()
+		}
+	}
+	a.publish(cfg, ts, sp, problem)
 }
 
-func (a *App) publish(cfg config.Config, ts tunnel.Status, sp ipc.SystemProxy) {
+func (a *App) publish(cfg config.Config, ts tailnet.Status, sp ipc.SystemProxy, problem string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	next := ipc.State{
 		Rev: a.state.Rev, Enabled: cfg.Enabled, Mode: cfg.Mode, Include: cfg.Include, Exclude: cfg.Exclude,
-		Exit: cfg.Exit, Locations: a.tunnel.Locations(), Tunnel: ts, SystemProxy: sp,
+		Tailscale: ts, Problem: problem, SystemProxy: sp,
 		ProxyAddr: a.proxyLn.Addr().String(),
 	}
 	if a.state.Rev != 0 && reflect.DeepEqual(a.state, next) {
@@ -285,8 +285,6 @@ func (a *App) Do(c ipc.Command) error {
 		change = func(cfg *config.Config) error { cfg.Enabled = c.Enabled; return nil }
 	case ipc.OpMode:
 		change = func(cfg *config.Config) error { cfg.Mode = c.Mode; return nil }
-	case ipc.OpExit:
-		change = func(cfg *config.Config) error { cfg.Exit = c.Exit; return nil }
 	case ipc.OpAdd, ipc.OpRemove:
 		change = func(cfg *config.Config) error { return editList(cfg, c) }
 	case ipc.OpSettings:
@@ -301,12 +299,12 @@ func (a *App) Do(c ipc.Command) error {
 	if err != nil {
 		return err
 	}
-	a.applyConfig(cfg)
+	ts := a.apply(cfg)
 	// Show the new settings at once; changing the system proxy takes a while.
 	a.mu.Lock()
-	sp := a.state.SystemProxy
+	sp, problem := a.state.SystemProxy, a.state.Problem
 	a.mu.Unlock()
-	a.publish(cfg, a.tunnel.Status(), sp)
+	a.publish(cfg, ts, sp, problem)
 	a.kick()
 	return nil
 }
@@ -373,7 +371,7 @@ func (a *App) handler() http.Handler {
 	return mux
 }
 
-// directPAC is served while sluice is off.
+// directPAC is served while there is nothing to split.
 var directPAC = []byte("function FindProxyForURL() { return \"DIRECT\"; }\n")
 
 func (a *App) pacPrefix() string {

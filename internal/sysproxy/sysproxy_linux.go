@@ -26,15 +26,27 @@ func (desktops) targets() (t []string, _ error) {
 		t = append(t, gnome)
 	}
 	if strings.Contains(os.Getenv("XDG_CURRENT_DESKTOP"), "KDE") {
-		if _, err := exec.LookPath("kwriteconfig6"); err == nil {
+		if kdeTool("kwriteconfig") != "" {
 			t = append(t, kde)
 		}
 	}
 	return t, nil
 }
 
+// kdeTool returns the program's name on Plasma 6 or 5, or "".
+func kdeTool(name string) string {
+	for _, v := range []string{"6", "5"} {
+		if _, err := lookPath(name + v); err == nil {
+			return name + v
+		}
+	}
+	return ""
+}
+
+var lookPath = exec.LookPath // replaced by tests
+
 func kread(key string) (string, error) {
-	return run("kreadconfig6", "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key)
+	return run(kdeTool("kreadconfig"), "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key)
 }
 
 func kwrite(key, value string) error {
@@ -44,7 +56,7 @@ func kwrite(key, value string) error {
 	} else {
 		args = append(args, value)
 	}
-	_, err := run("kwriteconfig6", args...)
+	_, err := run(kdeTool("kwriteconfig"), args...)
 	return err
 }
 

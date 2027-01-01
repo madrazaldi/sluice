@@ -48,7 +48,7 @@ func newFake(t *testing.T) (*Manager, *fake) {
 func TestEngageRestore(t *testing.T) {
 	m, f := newFake(t)
 	for _, u := range []string{prefix + "1", prefix + "2"} { // a rule change must not overwrite the backup
-		if err := m.Engage(u); err != nil {
+		if _, err := m.Engage(u); err != nil {
 			t.Fatal(err)
 		}
 		if f.s["a"]["url"] != u || f.s["b"]["url"] != u {
@@ -83,12 +83,18 @@ func TestRestoreKeepsForeignChanges(t *testing.T) {
 func TestPartialFailure(t *testing.T) {
 	m, f := newFake(t)
 	f.fail = map[string]bool{"a": true}
-	if err := m.Engage(prefix + "1"); err != nil {
+	report, err := m.Engage(prefix + "1")
+	if err != nil {
 		t.Errorf("one working target is enough: %v", err)
+	}
+	for _, x := range report {
+		if (x.Error != "") != (x.Name == "a") || len(report) != 2 {
+			t.Errorf("report: %+v", report)
+		}
 	}
 	f.fail["b"] = true
 	f.s["b"] = settings{"url": ""}
-	if err := m.Engage(prefix + "1"); err == nil {
+	if _, err := m.Engage(prefix + "1"); err == nil {
 		t.Error("want error when nothing could be set")
 	}
 }
@@ -98,7 +104,7 @@ func TestRecognizesOtherPort(t *testing.T) {
 	m, f := newFake(t)
 	m.Engage(prefix + "1")
 	m = &Manager{marker: marker, path: m.path, b: f}
-	if err := m.Engage("http://127.0.0.1:2" + marker + "1"); err != nil {
+	if _, err := m.Engage("http://127.0.0.1:2" + marker + "1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Restore(); err != nil || f.s["b"]["url"] != "http://corp/pac" {
@@ -176,7 +182,7 @@ func TestLive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := m.Engage(prefix + "x.pac"); err != nil {
+	if _, err := m.Engage(prefix + "x.pac"); err != nil {
 		t.Fatal(err)
 	}
 	for _, x := range targets {

@@ -34,7 +34,7 @@ func sample() *ipnstate.Status {
 }
 
 func TestDescribe(t *testing.T) {
-	using := &ipn.Prefs{ExitNodeID: "exit"}
+	using := &ipn.Prefs{ExitNodeID: "exit", ExitNodeAllowLANAccess: true}
 	offering := &ipn.Prefs{AdvertiseRoutes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}}
 	state := func(s ipn.State) *ipnstate.Status { st := sample(); st.BackendState = s.String(); return st }
 	unresolved := sample()
@@ -47,7 +47,8 @@ func TestDescribe(t *testing.T) {
 	}{
 		"active":     {sample(), using, zurich},
 		"connecting": {state(ipn.Starting), using, zurich},
-		"by address": {sample(), &ipn.Prefs{ExitNodeIP: netip.MustParseAddr("100.64.0.9")}, zurich},
+		"by address": {sample(), &ipn.Prefs{ExitNodeIP: netip.MustParseAddr("100.64.0.9"), ExitNodeAllowLANAccess: true}, zurich},
+		"no LAN":     {unresolved, &ipn.Prefs{ExitNodeID: "exit"}, Status{Phase: Active, Exit: "exit node", Offline: true, NoLAN: true}},
 		"no exit":    {sample(), &ipn.Prefs{}, Status{Phase: NoExit}},
 		"offering":   {sample(), offering, Status{Phase: NoExit, OffersExit: true}},
 		"off":        {state(ipn.Stopped), using, Status{Phase: Disconnected}},

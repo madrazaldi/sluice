@@ -9,6 +9,7 @@ require (
 	go.hasen.dev/shirei/ext/darkmode v0.11.0
 	go.hasen.dev/shirei/ext/window v0.11.0
 	golang.org/x/net v0.65.0
+	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
 	tailscale.com v1.106.8
@@ -49,7 +50,6 @@ require (
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/image v0.46.0 // indirect
-	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	golang.zx2c4.com/wireguard/windows v1.0.1 // indirect

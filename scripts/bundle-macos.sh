@@ -1,12 +1,19 @@
 #!/bin/sh
 # Builds dist/sluice.app on a Mac. Needs Go and the Xcode command line tools.
-# An existing bundle is updated in place.
+# An existing bundle is updated in place. VERSION sets the version of a release,
+# and ARCHS="arm64 amd64" makes a universal binary.
 set -eu
 cd "$(dirname "$0")/.."
 app=dist/sluice.app
 iconset="$(mktemp -d)/sluice.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$app/Contents/MacOS/sluice" ./cmd/sluice
+VERSION="${VERSION:-}"
+set --
+for arch in ${ARCHS:-$(go env GOARCH)}; do
+	CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" make build VERSION="$VERSION" OUT="dist/sluice-darwin-$arch"
+	set -- "$@" "dist/sluice-darwin-$arch"
+done
+lipo -create -output "$app/Contents/MacOS/sluice" "$@"
 go run ./scripts/icon "$iconset"
 iconutil -c icns -o "$app/Contents/Resources/sluice.icns" "$iconset"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -18,12 +25,17 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleExecutable</key><string>sluice</string>
 	<key>CFBundleIconFile</key><string>sluice</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.0</string>
-	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleShortVersionString</key><string>${VERSION:-0.0.0}</string>
+	<key>CFBundleVersion</key><string>${VERSION:-0.0.0}</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-# An ad-hoc signature is enough to run it on the Mac that built it.
-codesign --force --sign - "$app"
+# An ad-hoc signature is enough to run it on the Mac that built it. IDENTITY is
+# the name of a Developer ID certificate.
+if [ -n "${IDENTITY:-}" ]; then
+	codesign --force --options runtime --timestamp --sign "$IDENTITY" "$app"
+else
+	codesign --force --sign - "$app"
+fi
 echo "built $app"

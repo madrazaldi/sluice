@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -27,13 +28,18 @@ const (
 	tunMTU  = 1500
 
 	connFD = 3 // the connection to the main process, in Init
+
+	maxHello = 16 << 10 // size of the message that describes the program
 )
 
-var tunAddr = netip.MustParsePrefix("10.111.0.2/24")
+var (
+	tunAddr  = netip.MustParsePrefix("10.111.0.2/24")
+	tunAddr6 = netip.MustParsePrefix("fd73:6c75:6963::2/64")
+)
 
 // Run runs args in a sandbox served by the main process using dir, and returns
-// the program's exit status.
-func Run(dir string, args []string) (int, error) {
+// the program's exit status. With follow, the user's rules apply to it.
+func Run(dir string, args []string, follow bool) (int, error) {
 	path, err := exec.LookPath(args[0])
 	if err != nil {
 		return 127, err
@@ -55,7 +61,11 @@ func Run(dir string, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	cmd := exec.Command(self, append([]string{InitArg, dir, path}, args...)...)
+	hello, err := json.Marshal(Program{Path: path, FollowRules: follow})
+	if err != nil {
+		return 1, err
+	}
+	cmd := exec.Command(self, append([]string{InitArg, dir, string(hello), path}, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{f}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -94,14 +104,14 @@ func Run(dir string, args []string) (int, error) {
 }
 
 // Init runs inside the new namespaces. It sets up the network, then replaces
-// itself with the program. args are the config directory, the program's path and
-// its argument vector.
+// itself with the program. args are the config directory, a description for the
+// main process, the program's path and its argument vector.
 func Init(args []string) error {
-	if len(args) < 3 {
+	if len(args) < 4 {
 		return errors.New("not meant to be run by hand")
 	}
 	runtime.LockOSThread() // capabilities are per thread
-	dir, path, argv := args[0], args[1], args[2:]
+	dir, hello, path, argv := args[0], args[1], args[2], args[3:]
 	if err := setupDNS(dir); err != nil {
 		return fmt.Errorf("sandbox DNS: %w", err)
 	}
@@ -109,7 +119,7 @@ func Init(args []string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox network: %w", err)
 	}
-	if err := sendTUN(tun); err != nil {
+	if err := sendTUN(tun, hello); err != nil {
 		return fmt.Errorf("sandbox handover: %w", err)
 	}
 	unix.Close(tun)
@@ -248,7 +258,45 @@ func setupNetwork() (int, error) {
 			return 0, fmt.Errorf("%s: %w", step.name, err)
 		}
 	}
+	setupIPv6() // the system may have it disabled, which is fine
+	// Let ping work without privileges, as most systems do.
+	os.WriteFile("/proc/sys/net/ipv4/ping_group_range", fmt.Appendf(nil, "%d %[1]d", os.Getgid()), 0)
 	return tun, nil
+}
+
+// setupIPv6 gives the TUN device an address and the default route.
+func setupIPv6() error {
+	ifi, err := net.InterfaceByName(tunName)
+	if err != nil {
+		return err
+	}
+	s, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(s)
+	// struct in6_ifreq and struct in6_rtmsg.
+	addr := struct {
+		ip     [16]byte
+		prefix uint32
+		index  int32
+	}{tunAddr6.Addr().As16(), uint32(tunAddr6.Bits()), int32(ifi.Index)}
+	if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(s), unix.SIOCSIFADDR, uintptr(unsafe.Pointer(&addr))); e != 0 {
+		return e
+	}
+	route := struct {
+		dst, src, gateway [16]byte
+		kind              uint32
+		dstLen, srcLen    uint16
+		metric            uint32
+		info              uint64
+		flags             uint32
+		index             int32
+	}{metric: 1, flags: unix.RTF_UP, index: int32(ifi.Index)}
+	if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(s), unix.SIOCADDRT, uintptr(unsafe.Pointer(&route))); e != 0 {
+		return e
+	}
+	return nil
 }
 
 // defaultRoute adds 0.0.0.0/0 dev sluice0 with the SIOCADDRT ioctl.
@@ -282,8 +330,8 @@ func defaultRoute(s int) error {
 }
 
 // sendTUN passes the device to the main process and waits until it is served.
-func sendTUN(tun int) error {
-	if err := unix.Sendmsg(connFD, []byte{1}, unix.UnixRights(tun), nil, 0); err != nil {
+func sendTUN(tun int, hello string) error {
+	if err := unix.Sendmsg(connFD, []byte(hello), unix.UnixRights(tun), nil, 0); err != nil {
 		return err
 	}
 	b := make([]byte, 1)

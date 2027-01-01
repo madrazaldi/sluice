@@ -13,16 +13,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/madrazaldi/sluice/internal/bypass"
 	"github.com/madrazaldi/sluice/internal/config"
+	"github.com/madrazaldi/sluice/internal/helper"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/rules"
+	"github.com/madrazaldi/sluice/internal/sandbox"
+	"github.com/madrazaldi/sluice/internal/sysproxy"
 	"github.com/madrazaldi/sluice/internal/tailnet"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type fakeTailscale struct {
 	mu sync.Mutex
 	st tailnet.Status
 }
+
+func (f *fakeTailscale) Names() []string        { return []string{"corp.example"} }
+func (f *fakeTailscale) Routes() []netip.Prefix { return nil }
 
 func (f *fakeTailscale) Run(ctx context.Context) { <-ctx.Done() }
 func (f *fakeTailscale) Status() tailnet.Status {
@@ -31,24 +39,123 @@ func (f *fakeTailscale) Status() tailnet.Status {
 	return f.st
 }
 
-type fakeBypass struct{}
+type fakeBypass struct {
+	mu  sync.Mutex
+	net bypass.Network
+}
 
-func (fakeBypass) Dial(context.Context, string, string) (net.Conn, error) {
+func (*fakeBypass) Dial(context.Context, string, string) (net.Conn, error) {
 	return nil, errors.New("bypass")
 }
-func (fakeBypass) DialAddr(context.Context, string, netip.AddrPort) (net.Conn, error) {
+func (*fakeBypass) DialAddr(context.Context, string, netip.AddrPort) (net.Conn, error) {
 	return nil, errors.New("bypass")
 }
-func (fakeBypass) Check() error { return errors.New("strict filtering") }
+func (*fakeBypass) Exchange(context.Context, string, []byte) ([]byte, error) {
+	m := dnsmessage.Message{
+		Header:    dnsmessage.Header{Response: true},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("Site.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+		Answers: []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("site.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+			Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 9}},
+		}},
+	}
+	return m.Pack()
+}
+func (*fakeBypass) Ping(_ context.Context, _ netip.Addr, direct bool, _ uint16, _ []byte) error {
+	if direct {
+		return errors.New("bypass")
+	}
+	return nil
+}
+func (*fakeBypass) PingAddr(context.Context, netip.Addr, bool, uint16, uint16, []byte) error {
+	return errors.New("bypass")
+}
+func (*fakeBypass) Check() error { return errors.New("strict filtering") }
+func (*fakeBypass) Info() (string, []string, bool, error) {
+	return "eth0", []string{"192.0.2.53"}, false, nil
+}
+func (*fakeBypass) SetDNS([]string, bool)     {}
+func (*fakeBypass) DNSFellBack() bool         { return false }
+func (*fakeBypass) Watch(ctx context.Context) { <-ctx.Done() }
+func (f *fakeBypass) Network() bypass.Network {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.net
+}
+
+// calls records the order in which the system is changed.
+type calls struct {
+	mu  sync.Mutex
+	log []string
+}
+
+func (c *calls) add(s string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.log) == 0 || c.log[len(c.log)-1] != s {
+		c.log = append(c.log, s)
+	}
+}
+
+func (c *calls) take() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := strings.Join(c.log, " ")
+	c.log = nil
+	return s
+}
 
 type fakeSys struct {
-	mu  sync.Mutex
-	url string
+	calls
+	mu   sync.Mutex
+	url  string
+	fail bool
 }
 
-func (f *fakeSys) Engage(u string) error { f.mu.Lock(); defer f.mu.Unlock(); f.url = u; return nil }
-func (f *fakeSys) Restore() error        { return f.Engage("") }
-func (f *fakeSys) get() string           { f.mu.Lock(); defer f.mu.Unlock(); return f.url }
+func (f *fakeSys) Engage(u string) ([]sysproxy.Target, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail {
+		return nil, errors.New("locked down")
+	}
+	f.add("engage")
+	f.url = u
+	return []sysproxy.Target{{Name: "Test"}}, nil
+}
+func (f *fakeSys) Restore() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.add("restore")
+	f.url = ""
+	return nil
+}
+func (f *fakeSys) get() string { f.mu.Lock(); defer f.mu.Unlock(); return f.url }
+
+// fakeHelper reports to the fakeSys it belongs to.
+type fakeHelper struct {
+	mu        sync.Mutex
+	installed bool
+	cur       *helper.Policy
+	sys       *fakeSys
+}
+
+func (f *fakeHelper) Available() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.installed }
+func (f *fakeHelper) policy() *helper.Policy {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cur
+}
+func (f *fakeHelper) Set(p *helper.Policy) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p == nil && f.cur != nil {
+		f.sys.add("helper-off")
+	} else if p != nil {
+		f.sys.add("helper-on")
+	}
+	f.cur = p
+	return nil
+}
 
 func start(t *testing.T, edit func(*config.Config)) (*App, *fakeTailscale, *fakeSys, *ipc.Client, func()) {
 	t.Helper()
@@ -76,7 +183,7 @@ func start(t *testing.T, edit func(*config.Config)) (*App, *fakeTailscale, *fake
 	}
 	a := &App{store: store}
 	ft, fs := &fakeTailscale{st: tailnet.Status{Phase: tailnet.NoExit}}, &fakeSys{}
-	if err := a.init(ft, fakeBypass{}, fs); err != nil {
+	if err := a.init(ft, &fakeBypass{}, fs, &fakeHelper{sys: fs}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -115,7 +222,7 @@ func fetch(t *testing.T, url string) (int, string) {
 }
 
 func TestSystemProxyLifecycle(t *testing.T) {
-	a, ft, fs, c, stop := start(t, func(c *config.Config) { c.Exclude.Sites = []string{"first.com"} })
+	a, ft, fs, c, stop := start(t, func(c *config.Config) { c.Exclude = rules.List{{Site: "first.com"}} })
 	set := func(s tailnet.Status) {
 		ft.mu.Lock()
 		ft.st = s
@@ -129,7 +236,7 @@ func TestSystemProxyLifecycle(t *testing.T) {
 	set(tailnet.Status{Phase: tailnet.Active, Exit: "x", City: "Zurich"})
 	eventually(t, "proxy engaged", func() bool { return fs.get() != "" })
 	first := fs.get()
-	if code, body := fetch(t, first); code != 200 || !strings.Contains(body, `"first.com":true`) {
+	if code, body := fetch(t, first); code != 200 || !strings.Contains(body, `"first.com":1`) {
 		t.Errorf("PAC: %d %s", code, body)
 	}
 	s, err := c.State(t.Context(), 0)
@@ -138,11 +245,11 @@ func TestSystemProxyLifecycle(t *testing.T) {
 	}
 
 	// New rules need a new URL, or browsers keep the old file.
-	if _, err := c.Do(ipc.Command{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindSite, Value: "https://Example.com/x"}); err != nil {
+	if _, err := c.Do(ipc.Command{Op: ipc.OpAdd, Mode: rules.Exclude, Rules: rules.List{{Site: "https://Example.com/x"}}}); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "new PAC URL", func() bool { return fs.get() != first })
-	if code, body := fetch(t, fs.get()); code != 200 || !strings.Contains(body, `"example.com":true`) {
+	if code, body := fetch(t, fs.get()); code != 200 || !strings.Contains(body, `"example.com":1`) {
 		t.Errorf("PAC: %d %s", code, body)
 	}
 	if code, _ := fetch(t, "http://"+a.proxyLn.Addr().String()+"/pac/"+"wrong/x.pac"); code != 404 {
@@ -185,29 +292,283 @@ func TestCommands(t *testing.T) {
 	if x := <-got; x.Mode != rules.Include || x.Rev == s.Rev {
 		t.Errorf("watcher got %+v", x)
 	}
+	site, app := rules.Rule{Site: "8.8.8.0/24"}, rules.Rule{App: "/usr/bin/foo"}
 	for _, cmd := range []ipc.Command{
-		{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindApp, Value: "/usr/bin/foo"},
-		{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindApp, Value: "/usr/bin/foo"}, // no duplicate
-		{Op: ipc.OpAdd, Mode: rules.Exclude, Kind: ipc.KindSite, Value: "8.8.8.0/24"},
-		{Op: ipc.OpAdd, Mode: rules.Include, Kind: ipc.KindSite, Value: "a.com"},
+		{Op: ipc.OpAdd, Mode: rules.Exclude, Rules: rules.List{app}},
+		{Op: ipc.OpAdd, Mode: rules.Exclude, Rules: rules.List{app, site}}, // no duplicate
+		{Op: ipc.OpAdd, Mode: rules.Include, Rules: rules.List{{Site: "a.com"}}},
+		{Op: ipc.OpPreset, Mode: rules.Exclude, Name: "slack"},
+		{Op: ipc.OpGroup, Mode: rules.Exclude, Name: "Slack"},
+		{Op: ipc.OpEdit, Mode: rules.Exclude, Old: &site, Rules: rules.List{{Site: "9.9.9.0/24", Note: "x"}}},
 	} {
 		if s, err = c.Do(cmd); err != nil {
-			t.Fatal(err)
+			t.Fatalf("%+v: %v", cmd, err)
 		}
 	}
-	if len(s.Exclude.Apps) != 1 || len(s.Exclude.Sites) != 1 || len(s.Include.Sites) != 1 || len(s.Include.Apps) != 0 {
+	if len(s.Exclude) != 6 || s.Exclude[1].Site != "9.9.9.0/24" || !s.Exclude[3].Off || len(s.Include) != 1 {
 		t.Errorf("lists: %+v %+v", s.Include, s.Exclude)
 	}
-	if s, err = c.Do(ipc.Command{Op: ipc.OpRemove, Mode: rules.Exclude, Kind: ipc.KindApp, Value: "/usr/bin/foo"}); err != nil || len(s.Exclude.Apps) != 0 {
-		t.Errorf("remove: %+v, %v", s.Exclude, err)
+	for _, cmd := range []ipc.Command{
+		{Op: ipc.OpRemoveGroup, Mode: rules.Exclude, Name: "Slack"},
+		{Op: ipc.OpRemove, Mode: rules.Exclude, Rules: rules.List{app}},
+	} {
+		if s, err = c.Do(cmd); err != nil {
+			t.Fatalf("%+v: %v", cmd, err)
+		}
+	}
+	if len(s.Exclude) != 1 {
+		t.Errorf("after removing: %+v", s.Exclude)
 	}
 	for _, cmd := range []ipc.Command{
 		{Op: "x"}, {Op: ipc.OpMode, Mode: "x"},
-		{Op: ipc.OpAdd, Mode: rules.Include, Kind: ipc.KindSite, Value: "no good"},
-		{Op: ipc.OpAdd, Mode: rules.Include, Kind: "x", Value: "a.com"},
+		{Op: ipc.OpAdd, Mode: rules.Include, Rules: rules.List{{Site: "no good"}}},
+		{Op: ipc.OpAdd, Mode: rules.Include},
+		{Op: ipc.OpEdit, Mode: rules.Exclude, Old: &app, Rules: rules.List{site}},
+		{Op: ipc.OpRemove, Mode: rules.Exclude, Rules: rules.List{app}},
+		{Op: ipc.OpGroup, Mode: rules.Exclude},
+		{Op: ipc.OpProfile, Name: "nope"},
+		{Op: ipc.OpLaunch, Name: "/nope"},
+		{Op: ipc.OpConfigure, Settings: &config.Settings{}},
 	} {
 		if _, err := c.Do(cmd); err == nil {
 			t.Errorf("%+v: want error", cmd)
 		}
+	}
+}
+
+var active = tailnet.Status{Phase: tailnet.Active, Exit: "x"}
+
+func (f *fakeTailscale) set(s tailnet.Status) { f.mu.Lock(); defer f.mu.Unlock(); f.st = s }
+
+func TestNothingListedChangesNothing(t *testing.T) {
+	a, ft, fs, c, _ := start(t, nil)
+	ft.set(active)
+	a.kick()
+	eventually(t, "idle", func() bool { s, _ := c.State(t.Context(), 0); return s.Idle })
+	c.Do(ipc.Command{Op: ipc.OpInspect, Enabled: true})
+	eventually(t, "inspecting needs the proxy", func() bool { return fs.get() != "" })
+	r, err := c.Test(t.Context(), "a.com", "", false)
+	if err != nil || !r.Proxied || r.Bypass {
+		t.Errorf("while inspecting: %+v, %v", r, err)
+	}
+	c.Do(ipc.Command{Op: ipc.OpInspect})
+	eventually(t, "released", func() bool { return fs.get() == "" })
+	// An empty Include list means that nothing uses the exit node.
+	c.Do(ipc.Command{Op: ipc.OpMode, Mode: rules.Include})
+	eventually(t, "engaged", func() bool { return fs.get() != "" })
+}
+
+func TestSlowReconcileKeepsNewerState(t *testing.T) {
+	a, _, _, c, _ := start(t, nil)
+	old := a.apply()
+	if _, err := c.Do(ipc.Command{Op: ipc.OpAddProfile, Name: "New"}); err != nil {
+		t.Fatal(err)
+	}
+	a.update(old.describe)
+	if s, _ := c.State(t.Context(), 0); s.Title() != "New" {
+		t.Errorf("the state went back to %s", s.Title())
+	}
+}
+
+func TestPause(t *testing.T) {
+	a, ft, fs, c, _ := start(t, func(c *config.Config) { c.Exclude = rules.List{{Site: "a.com"}} })
+	ft.set(active)
+	a.kick()
+	eventually(t, "engaged", func() bool { return fs.get() != "" })
+	s, err := c.Do(ipc.Command{Op: ipc.OpPause, Minutes: 5})
+	if err != nil || s.PausedUntil == nil || s.Splitting() {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	eventually(t, "released", func() bool { return fs.get() == "" })
+	if a.proxy.Decide("a.com", nil).Bypass {
+		t.Error("the proxy still bypasses the exit node")
+	}
+	a.mu.Lock()
+	a.pausedUntil = time.Now().Add(-time.Second)
+	a.mu.Unlock()
+	a.kick()
+	eventually(t, "resumed", func() bool { return fs.get() != "" })
+}
+
+func TestNetworks(t *testing.T) {
+	a, ft, fs, c, _ := start(t, func(c *config.Config) {
+		c.Exclude = rules.List{{Site: "a.com"}}
+		c.TrustedOnly = true
+		c.Profiles = []config.Profile{{Name: "Work", Mode: rules.Include}}
+		c.Networks = []config.Network{{ID: "home", Trusted: true}, {ID: "work", Trusted: true, Profile: "Work"}, {ID: "cafe"}}
+	})
+	ft.set(active)
+	fb := a.bypass.(*fakeBypass)
+	join := func(id string) ipc.State {
+		fb.mu.Lock()
+		fb.net = bypass.Network{ID: id, Name: id}
+		fb.mu.Unlock()
+		a.networkChanged(true)
+		var s ipc.State
+		eventually(t, "network "+id, func() bool {
+			s, _ = c.State(t.Context(), 0)
+			return s.Network.ID == id && s.Tailscale.Phase == tailnet.Active
+		})
+		return s
+	}
+	for id, want := range map[string]bool{"": true, "cafe": true, "new": true, "home": false} {
+		if s := join(id); s.Untrusted != want || s.Splitting() == want {
+			t.Errorf("%q: untrusted %v", id, s.Untrusted)
+		}
+	}
+	if s := join("work"); s.Title() != "Work" || s.Mode != rules.Include {
+		t.Errorf("joined work, using %s", s.Title())
+	}
+	// The user may choose another one while they stay.
+	c.Do(ipc.Command{Op: ipc.OpProfile, Name: config.DefaultProfile})
+	a.reconcileSoon(t, fs)
+	if s, _ := c.State(t.Context(), 0); s.Title() != config.DefaultProfile {
+		t.Errorf("switched back to %s", s.Title())
+	}
+}
+
+// reconcileSoon waits until a kick was handled.
+func (a *App) reconcileSoon(t *testing.T, fs *fakeSys) {
+	t.Helper()
+	fs.take()
+	a.kick()
+	eventually(t, "reconciled", func() bool { fs.calls.mu.Lock(); defer fs.calls.mu.Unlock(); return len(fs.log) > 0 })
+}
+
+func TestHelperOrder(t *testing.T) {
+	a, ft, fs, c, stop := start(t, func(c *config.Config) {
+		c.Exclude = rules.List{{App: "/usr/bin/foo"}, {Site: "bank.com", Except: true}}
+	})
+	fh := a.helper.(*fakeHelper)
+	fh.mu.Lock()
+	fh.installed = true
+	fh.mu.Unlock()
+	a.reconcileSoon(t, fs)
+	fs.take()
+	ft.set(active)
+	a.kick()
+	eventually(t, "helper in use", func() bool { return fh.policy() != nil })
+	// Programs must be told to use the proxy for bank.com first.
+	if got := fs.take(); got != "engage helper-on" {
+		t.Errorf("starting: %s", got)
+	}
+	if r, _ := c.Test(t.Context(), "https://bank.com/x", "/usr/bin/foo", false); !r.Proxied || r.Bypass {
+		t.Errorf("exception: %+v", r)
+	}
+	c.Do(ipc.Command{Op: ipc.OpEnable})
+	eventually(t, "released", func() bool { return fs.get() == "" })
+	if got := fs.take(); got != "helper-off restore" {
+		t.Errorf("stopping: %s", got)
+	}
+	fs.mu.Lock()
+	fs.fail = true
+	fs.mu.Unlock()
+	c.Do(ipc.Command{Op: ipc.OpEnable, Enabled: true})
+	eventually(t, "failure", func() bool { s, _ := c.State(t.Context(), 0); return s.Helper.Error != "" })
+	if fh.policy() != nil {
+		t.Error("the helper is in use although exceptions cannot work")
+	}
+	stop()
+}
+
+func TestProfilesAndImport(t *testing.T) {
+	_, _, _, c, _ := start(t, func(c *config.Config) { c.Exclude = rules.List{{Site: "a.com"}} })
+	s, err := c.Do(ipc.Command{Op: ipc.OpAddProfile, Name: "Travel"})
+	if err != nil || s.Title() != "Travel" || len(s.Exclude) != 1 {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	backup := s.Export()
+	c.Do(ipc.Command{Op: ipc.OpRemove, Mode: rules.Exclude, Rules: rules.List{{Site: "a.com"}}})
+	profiles, _, err := config.ParseImport(string(backup))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = c.Do(ipc.Command{Op: ipc.OpImport, Profiles: profiles})
+	if err != nil || s.Title() != "Travel" || len(s.Exclude) != 1 || len(s.Profiles) != 1 {
+		t.Errorf("%+v, %v", s, err)
+	}
+	if _, list, err := config.ParseImport("a.com, b.com # both\n"); err != nil || len(list) != 2 {
+		t.Errorf("plain list: %v, %v", list, err)
+	}
+	for _, bad := range []string{"{}", `{"version":2,"profiles":[{}]}`, "{"} {
+		if _, _, err := config.ParseImport(bad); err == nil {
+			t.Errorf("%s: want error", bad)
+		}
+	}
+}
+
+func TestRoute(t *testing.T) {
+	a, ft, fs, c, _ := start(t, func(c *config.Config) {
+		c.Exclude = rules.List{{Site: "a.com"}, {Site: "b.com", App: "foo"}}
+	})
+	ft.set(active)
+	a.kick()
+	eventually(t, "engaged", func() bool { return fs.get() != "" })
+	for _, tt := range []struct {
+		target, app              string
+		bypass, proxied, depends bool
+	}{
+		{"https://x.a.com:8443/y", "", true, true, false},
+		{"a.com:80", "", true, true, false},
+		{"c.com", "", false, false, false},
+		{"b.com", "", false, true, true},
+		{"b.com", "foo", true, true, false},
+		{"host.corp.example", "", false, false, false},
+	} {
+		r, err := c.Test(t.Context(), tt.target, tt.app, false)
+		if err != nil || r.Bypass != tt.bypass || r.Proxied != tt.proxied || r.DependsOnApp != tt.depends {
+			t.Errorf("%s %s: %+v, %v", tt.target, tt.app, r, err)
+		}
+	}
+	if r, err := c.Test(t.Context(), "a.com", "", true); err != nil || r.Error != "bypass" {
+		t.Errorf("trying: %+v, %v", r, err)
+	}
+	for _, bad := range []string{"", "http://", "a b"} {
+		if _, err := c.Test(t.Context(), bad, "", false); err == nil {
+			t.Errorf("%q: want error", bad)
+		}
+	}
+}
+
+func TestSandboxFollowsRules(t *testing.T) {
+	a, ft, fs, _, _ := start(t, func(c *config.Config) { c.Exclude = rules.List{{Site: "site.com"}} })
+	ft.set(active)
+	a.kick()
+	eventually(t, "engaged", func() bool { return fs.get() != "" })
+	n := a.sandboxNetwork(sandbox.Program{Path: "/bin/x", FollowRules: true})
+	ip := netip.MustParseAddr("203.0.113.9")
+	if err := n.Ping(t.Context(), ip, false, 1, 1, nil); err != nil {
+		t.Errorf("an address of no known site uses the exit node, got: %v", err)
+	}
+	q := dnsmessage.Message{Questions: []dnsmessage.Question{{
+		Name: dnsmessage.MustNewName("Site.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+	}}}
+	b, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := n.Dial(t.Context(), "udp", bypass.DNSAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write(b)
+	if _, err := conn.Read(make([]byte, 1500)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Dial(t.Context(), "tcp", netip.AddrPortFrom(ip, 443)); err == nil || err.Error() != "bypass" {
+		t.Errorf("site.com by its address: %v", err)
+	}
+	if err := n.Ping(t.Context(), ip, false, 1, 1, nil); err == nil {
+		t.Error("ping to site.com used the exit node")
+	}
+	for _, local := range []string{"127.0.0.1:80", "[::1]:80", "0.0.0.0:80"} {
+		if _, err := n.Dial(t.Context(), "tcp", netip.MustParseAddrPort(local)); !errors.Is(err, errLocal) {
+			t.Errorf("%s: %v", local, err)
+		}
+	}
+	e := a.proxy.History.Entries()
+	if len(e) != 1 || e[0].Host != "site.com" || !e[0].Bypass || e[0].Error == "" {
+		t.Errorf("history: %+v", e)
 	}
 }

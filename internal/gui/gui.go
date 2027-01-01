@@ -5,15 +5,14 @@ package gui
 import (
 	"context"
 	"os/exec"
-	"path"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/madrazaldi/sluice/internal/apps"
+	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/ipc"
-	"github.com/madrazaldi/sluice/internal/rules"
-	"github.com/madrazaldi/sluice/internal/tailnet"
+	"github.com/madrazaldi/sluice/internal/proxy"
 
 	shirei "go.hasen.dev/shirei"
 	"go.hasen.dev/shirei/app"
@@ -25,7 +24,8 @@ import (
 )
 
 const (
-	width, height = 600, 760
+	width, height = 860, 720
+	navWidth      = 168
 	margin        = 20
 )
 
@@ -33,8 +33,20 @@ const (
 type backend interface {
 	State(ctx context.Context, rev uint64) (ipc.State, error)
 	Do(ipc.Command) (ipc.State, error)
-	Apps(context.Context) ([]string, error)
+	Apps(context.Context) (ipc.Apps, error)
+	Activity(context.Context) ([]proxy.Entry, error)
+	Test(ctx context.Context, target, app string, try bool) (ipc.Route, error)
+	Doctor(context.Context) ([]ipc.Check, error)
 }
+
+type page int
+
+const (
+	overview page = iota
+	ruleList
+	activity
+	settings
+)
 
 // view holds the window's state. Except for the backend, it belongs to the UI
 // thread; other goroutines change it through shirei.Post.
@@ -45,27 +57,26 @@ type view struct {
 	loaded bool
 	s      ipc.State
 	lost   string // why the main process is unreachable
+	err    string // a failed command
+	page   page
+	wide   float32 // the width of the page's content
 
-	site, app       string // text being entered
-	siteErr, appErr string
-	err             string // any other failed command
+	enabled bool // bound to the switch
 
-	apps    []string // running programs
-	enabled bool     // bound to the controls
-	mode    rules.Mode
-	// switching is set while a mode change is pending. Edits wait for it, or
-	// they would end up in the list of the other mode.
-	switching bool
+	overviewPage
+	rulesPage
+	activityPage
+	settingsPage
 }
 
 // Run shows the window until the user closes it.
 func Run(c *ipc.Client, icon []byte) {
-	v := &view{be: c, dark: darkmode.OSDarkMode}
+	v := newView(c, darkmode.OSDarkMode)
 	go v.watch()
 	preloadFonts()
 	app.SetupWindow("sluice", width, height)
 	app.SetupIconBytes(icon)
-	window.SetMinSize(480, 520)
+	window.SetMinSize(640, 520)
 	app.SetupDrive()
 	app.Run(v.frame)
 }
@@ -103,10 +114,17 @@ func (v *view) watch() {
 	}
 }
 
+func newView(be backend, dark func() bool) *view {
+	v := &view{be: be, dark: dark}
+	v.icons = map[string]ImageId{}
+	v.known = map[string]apps.App{}
+	return v
+}
+
 func (v *view) set(s ipc.State) {
 	if !v.loaded {
 		v.loaded = true
-		v.refreshApps()
+		v.loadSettings(&s)
 	}
 	v.s = s
 	v.enabled = s.Enabled
@@ -133,265 +151,216 @@ func (v *view) do(c ipc.Command, done func(err string)) {
 
 func (v *view) setErr(s string) { v.err = s }
 
-func (v *view) refreshApps() {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if apps, err := v.be.Apps(ctx); err == nil {
-			shirei.Post(func() { v.apps = apps })
-		}
-	}()
+// run is do for commands whose failure is shown at the top.
+func (v *view) run(c ipc.Command) { v.do(c, v.setErr) }
+
+// configure changes the settings.
+func (v *view) configure(change func(*config.Settings)) {
+	cfg := v.s.Config.Clone()
+	change(&cfg.Settings)
+	v.run(ipc.Command{Op: ipc.OpConfigure, Settings: &cfg.Settings})
 }
 
 func (v *view) frame() {
 	SetDarkMode(v.dark())
-	ModAttrs(UseSurface(SurfaceCanvas))
-	Container(Attrs(Viewport, Pad(margin), Gap(18)), func() {
-		ScrollOnInput()
-		ScrollBars()
-		if !v.loaded {
+	ModAttrs(UseSurface(SurfaceCanvas), Row)
+	v.wide = min(GetHost().WindowSize[0]-navWidth-2*margin, 760)
+	if !v.loaded {
+		Container(Attrs(Pad(margin), MaxWidth(GetHost().WindowSize[0])), func() {
 			if v.lost != "" {
-				notice(ToneDanger, IcoCircleAlert, "Cannot reach sluice", v.lost)
+				v.notice(ToneDanger, IcoCircleAlert, "Cannot reach sluice", v.lost, nil)
 			} else {
 				Label("Connecting to sluice…", MutedText)
 			}
-			return
-		}
-		v.header()
-		v.notices()
-		for _, section := range []func(){v.modePicker, v.sites, v.appList} {
-			Container(Attrs(Expand, MaxWidth(contentWidth()), Gap(8)), section)
-		}
-		v.footer()
-	})
-}
-
-func (v *view) header() {
-	text, ok := v.s.Summary()
-	Container(Attrs(Row, Expand, CrossMid, Gap(12)), func() {
-		tone, icon := ToneNeutral, IcoShieldOff
-		switch {
-		case !ok:
-			tone, icon = ToneWarning, IcoShieldAlert
-		case v.s.Splitting():
-			tone, icon = ToneSuccess, IcoShieldCheck
-		}
-		Container(Attrs(UseTone(tone), Corners(10), Pad(9)), func() { Icon(icon, FontSize(22)) })
-		Container(Attrs(Gap(2), Grow(1)), func() {
-			Label(text, FontSize(17), FontWeight(WeightSemibold))
-			sub := "Split tunneling for Tailscale exit nodes"
-			if t := v.s.Tailscale; v.s.Splitting() {
-				sub = "Exit node: " + t.Exit
-				if t.Country != "" {
-					sub += " · " + t.City + ", " + t.Country
-				}
-			}
-			Label(sub, FontSize(12), MutedText)
 		})
-		was := v.enabled
-		NextAccessName("enabled")
-		NextAccessLabel("Split tunneling")
-		ToggleSwitch(&v.enabled)
-		if v.enabled != was {
-			v.do(ipc.Command{Op: ipc.OpEnable, Enabled: v.enabled}, v.setErr)
-		}
-	})
-}
-
-// contentWidth is the width between the window's margins. Shirei wraps text only
-// at an explicit maximum width.
-func contentWidth() float32 { return GetHost().WindowSize[0] - 2*margin }
-
-func notice(tone ToneRole, icon IconGlyph, title, text string) {
-	Container(Attrs(UseTone(tone), Expand, Row, Gap(10), Pad(12), Corners(8), BorderWidth(1)), func() {
-		Icon(icon, FontSize(16))
-		Container(Attrs(Gap(6), Grow(1), MaxWidth(contentWidth()-60)), func() {
-			Label(title, FontWeight(WeightSemibold))
-			Label(text, FontSize(12))
-		})
-	})
-}
-
-func (v *view) notices() {
-	switch t := v.s.Tailscale; {
-	case t.Phase == tailnet.Unavailable:
-		notice(ToneWarning, IcoCircleAlert, "Cannot reach Tailscale",
-			"sluice works together with the Tailscale app. Install or start it, and connect.")
-	case !v.s.Enabled:
-	case t.Phase == tailnet.NoExit && t.OffersExit:
-		notice(ToneNeutral, IcoInfo, "This computer offers itself as an exit node",
-			"Tailscale does not let it use another exit node at the same time. To use one, stop offering this computer first.")
-	case t.Phase == tailnet.NoExit, t.Phase == tailnet.Disconnected:
-		notice(ToneNeutral, IcoInfo, "Nothing to split right now",
-			"Choose an exit node in Tailscale, such as a Mullvad location. Your lists apply as soon as it is on.")
-	case t.Offline:
-		notice(ToneWarning, IcoCircleAlert, "The exit node is not responding",
-			"Choose another one in Tailscale. Connections around the exit node still work.")
-	}
-	if v.s.Splitting() && v.s.Problem != "" {
-		notice(ToneDanger, IcoCircleAlert, "Connections cannot go around the exit node", v.s.Problem)
-	}
-	if v.s.Enabled && v.s.SystemProxy.Error != "" {
-		notice(ToneDanger, IcoCircleAlert, "The system proxy settings could not be changed", v.s.SystemProxy.Error)
-	}
-	if v.lost != "" {
-		notice(ToneDanger, IcoCircleAlert, "Cannot reach sluice", v.lost)
-	}
-	if v.err != "" {
-		notice(ToneDanger, IcoCircleAlert, "That did not work", v.err)
-	}
-}
-
-func heading(title, hint string) {
-	Container(Attrs(Gap(2), Expand), func() {
-		Label(title, FontWeight(WeightSemibold))
-		if hint != "" {
-			Label(hint, FontSize(12), MutedText)
-		}
-	})
-}
-
-func (v *view) modePicker() {
-	heading("Mode", "")
-	attrs := DefaultSegmentedControlAttrs()
-	attrs.Expand = true
-	attrs.Disabled = v.switching
-	NextAccessName("mode")
-	if SegmentedControlExt(&v.mode, attrs, func() {
-		SegmentedCell("Include", rules.Include)
-		SegmentedCell("Exclude", rules.Exclude)
-	}) && v.mode != v.s.Mode {
-		v.site, v.app, v.siteErr, v.appErr = "", "", "", ""
-		// The lists shown are still those of the previous mode until the reply.
-		v.switching = true
-		v.do(ipc.Command{Op: ipc.OpMode, Mode: v.mode}, func(err string) {
-			v.switching, v.mode = false, v.s.Mode
-			v.setErr(err)
-		})
-	}
-	text := "Only the sites and apps below use the exit node, plus apps that ignore the system proxy settings."
-	if v.mode == rules.Exclude {
-		text = "Everything uses the exit node, except the sites and apps below."
-	}
-	Label(text, FontSize(12), MutedText)
-}
-
-// add submits what was typed or picked; buf keeps the text if it was invalid.
-func (v *view) add(kind, value string, buf, errText *string) {
-	if strings.TrimSpace(value) == "" {
 		return
 	}
-	v.do(ipc.Command{Op: ipc.OpAdd, Mode: v.s.Mode, Kind: kind, Value: value}, func(err string) {
-		*errText = err
-		if err == "" {
-			*buf = ""
+	v.nav()
+	title, show := "", v.overview
+	switch v.page {
+	case ruleList:
+		title, show = "Rules", v.rules
+	case activity:
+		title, show = "Activity", v.activity
+	case settings:
+		title, show = "Settings", v.settings
+	}
+	// The activity list scrolls by itself.
+	scroll := v.page != activity
+	ContainerWithKey(v.page, Attrs(Viewport, Grow(1), Expand, Pad(margin), Gap(16)), func() {
+		if scroll {
+			ScrollOnInput()
+			ScrollBars()
 		}
-	})
-}
-
-func (v *view) entry(kind, name, placeholder string, buf, errText *string, extra func()) {
-	Container(Attrs(Row, Expand, Gap(8)), func() {
-		attrs := DefaultTextInputAttrs()
-		attrs.Placeholder = placeholder
-		attrs.NoAutoFocus = true
-		attrs.Error = *errText
-		attrs.Disabled = v.switching
-		submit := false
-		Container(Attrs(Grow(1)), func() {
-			NextAccessName(name)
-			TextInputExt(buf, attrs)
-			submit = !v.switching && HasFocusWithin() && GetFrameInput().Key == KeyEnter
-		})
-		NextAccessName(name + "_add")
-		NextButtonDisabled(v.switching || strings.TrimSpace(*buf) == "")
-		if Button(IcoPlus, "Add") || submit {
-			v.add(kind, *buf, buf, errText)
+		if title != "" {
+			Label(title, FontSize(20), FontWeight(WeightSemibold))
 		}
-		if extra != nil {
-			extra()
+		if v.lost != "" {
+			v.notice(ToneDanger, IcoCircleAlert, "Cannot reach sluice", v.lost, nil)
 		}
-	})
-}
-
-func (v *view) list(kind string, items []string, icon IconGlyph, empty string, show func(string) (title, sub string)) {
-	Container(Attrs(UseSurface(SurfacePanel), Expand, Corners(8), BorderWidth(1)), func() {
-		if len(items) == 0 {
-			Container(Attrs(Pad(12)), func() { Label(empty, FontSize(12), MutedText) })
-			return
-		}
-		for n, item := range items {
-			if n > 0 {
-				HDivider()
-			}
-			ContainerWithKey(kind+item, Attrs(Row, Expand, CrossMid, Gap(10), Pad2(6, 12)), func() {
-				Icon(icon, FontSize(14), MutedText)
-				title, sub := show(item)
-				Container(Attrs(Grow(1), Gap(1)), func() {
-					Label(title)
-					if sub != "" {
-						Label(sub, FontSize(11), MutedText, MaxLines(1), TextEllipsis())
-					}
-				})
-				NextAccessName("remove")
-				NextAccessLabel("Remove " + title)
-				NextButtonType(ButtonGhost)
-				if CtrlButton(IcoTrash2, "", !v.switching) {
-					v.do(ipc.Command{Op: ipc.OpRemove, Mode: v.s.Mode, Kind: kind, Value: item}, v.setErr)
+		if v.err != "" {
+			v.notice(ToneDanger, IcoCircleAlert, "That did not work", v.err, func() {
+				if action("dismiss", "Dismiss") {
+					v.err = ""
 				}
 			})
 		}
+		show()
 	})
 }
 
-func (v *view) sites() {
-	heading("Sites", "Domains include their subdomains. IP addresses and ranges work too.")
-	v.entry(ipc.KindSite, "site", "example.com or 203.0.113.0/24", &v.site, &v.siteErr, nil)
-	v.list(ipc.KindSite, v.s.List().Sites, IcoGlobe, "No sites yet.", func(s string) (string, string) {
-		switch {
-		case strings.HasPrefix(s, "*."):
-			return s, "subdomains only"
-		case strings.HasPrefix(s, "="):
-			return s[1:], "exactly this name"
-		}
-		return s, ""
-	})
-}
-
-// appTitle splits an app rule into a name and the path that explains it.
-func appTitle(p string) (string, string) {
-	if !strings.HasPrefix(p, "/") {
-		return p, "any program with this name"
-	}
-	return strings.TrimSuffix(path.Base(p), ".app"), p
-}
-
-func (v *view) appList() {
-	apps := v.s.List().Apps
-	heading("Apps", "For apps that follow the system proxy settings, like browsers. Use \"sluice run\" for others.")
-	v.entry(ipc.KindApp, "app", "Program name or path", &v.app, &v.appErr, func() {
-		options := []SelectOption[string]{}
-		for _, p := range v.apps {
-			if !slices.Contains(apps, p) {
-				title, _ := appTitle(p)
-				options = append(options, SelectOption[string]{Value: p, Label: title})
+func (v *view) nav() {
+	NavListExt(NavListAttrs{Width: navWidth, Footer: v.profilePicker}, func() {
+		for _, n := range []struct {
+			page page
+			icon IconGlyph
+			name string
+		}{{overview, IcoShieldCheck, "Overview"}, {ruleList, IcoList, "Rules"}, {activity, IcoActivity, "Activity"}, {settings, IcoSettings, "Settings"}} {
+			NextAccessName("nav-" + strings.ToLower(n.name))
+			if NavItem(n.page, n.icon, n.name, v.page == n.page) && v.page != n.page {
+				v.page, v.err = n.page, ""
 			}
 		}
-		picked := ""
-		NextAccessName("running")
-		if SelectExt(&picked, options, SelectAttrs{
-			Placeholder: "Running…", MinWidth: 110, Filterable: true, Disabled: v.switching || len(options) == 0,
-		}) {
-			v.add(ipc.KindApp, picked, &v.app, &v.appErr)
-		}
 	})
-	v.list(ipc.KindApp, apps, IcoAppWindow, "No apps yet.", appTitle)
 }
 
-func (v *view) footer() {
-	sp := v.s.SystemProxy
-	text := "Proxy for manual setup: " + v.s.ProxyAddr + " (HTTP and SOCKS5)"
-	if sp.Active {
-		text = "System proxy settings are managed by sluice · " + v.s.ProxyAddr
+// profilePicker switches between profiles, once there is more than one.
+func (v *view) profilePicker() {
+	names := v.s.ProfileNames()
+	if len(names) < 2 {
+		return
 	}
-	Label(text, FontSize(11), SubtleText)
+	Container(Attrs(Pad(10), Gap(4), Expand), func() {
+		Label("Profile", FontSize(11), MutedText)
+		options := []SelectOption[string]{}
+		for _, n := range names {
+			options = append(options, SelectOption[string]{Value: n, Label: n})
+		}
+		name := v.s.Title()
+		NextAccessName("profile")
+		if SelectExt(&name, options, SelectAttrs{Width: navWidth - 44}) && name != v.s.Title() {
+			v.run(ipc.Command{Op: ipc.OpProfile, Name: name})
+		}
+	})
+}
+
+// The building blocks of all pages follow. Shirei wraps text only at an
+// explicit maximum width.
+
+func (v *view) notice(tone ToneRole, icon IconGlyph, title, text string, extra func()) {
+	Container(Attrs(UseTone(tone), Expand, MaxWidth(v.wide), Row, Gap(10), Pad(12), Corners(8), BorderWidth(1)), func() {
+		Icon(icon, FontSize(16))
+		Container(Attrs(Gap(6), Grow(1), MaxWidth(v.wide-60)), func() {
+			Label(title, FontWeight(WeightSemibold))
+			if text != "" {
+				Label(text, FontSize(12))
+			}
+			if extra != nil {
+				Container(Attrs(Row, Gap(8)), extra)
+			}
+		})
+	})
+}
+
+// section is a titled card. Without rows it is just the title.
+func (v *view) section(title, hint string, body func()) {
+	Container(Attrs(Gap(8), Expand, MaxWidth(v.wide)), func() {
+		Container(Attrs(Gap(2), Expand), func() {
+			Label(title, FontWeight(WeightSemibold))
+			if hint != "" {
+				Label(hint, FontSize(12), MutedText)
+			}
+		})
+		if body != nil {
+			v.card(body)
+		}
+	})
+}
+
+func (v *view) card(body func()) {
+	Container(Attrs(UseSurface(SurfacePanel), Expand, MaxWidth(v.wide), Corners(8), BorderWidth(1)), body)
+}
+
+// field is a row in a card: text on the left, a control on the right.
+func (v *view) field(title, hint string, control func()) { v.fieldWith(240, title, hint, control) }
+
+// fieldWith is field for a control that needs the given width.
+func (v *view) fieldWith(room float32, title, hint string, control func()) {
+	Container(Attrs(Row, Expand, CrossMid, Gap(12), Pad2(10, 12)), func() {
+		Container(Attrs(Grow(1), Gap(2), MaxWidth(v.wide-room)), func() {
+			Label(title)
+			if hint != "" {
+				Label(hint, FontSize(11), MutedText)
+			}
+		})
+		if control != nil {
+			control()
+		}
+	})
+}
+
+// toggle is a field with a switch.
+func (v *view) toggle(name, title, hint string, on bool, change func(bool)) {
+	v.fieldWith(90, title, hint, func() {
+		now := on
+		NextAccessName(name)
+		NextAccessLabel(title)
+		ToggleSwitch(&now)
+		if now != on {
+			change(now)
+		}
+	})
+}
+
+func action(name, label string) bool {
+	NextAccessName(name)
+	return CtrlButton(NoIcon, label, true)
+}
+
+func iconAction(name, label string, icon IconGlyph) bool {
+	NextAccessName(name)
+	NextAccessLabel(label)
+	NextButtonType(ButtonGhost)
+	clicked := CtrlButton(icon, "", true)
+	return clicked
+}
+
+// split lays out two parts next to each other, or below each other in a narrow
+// window.
+func (v *view) split(first, second func()) {
+	if v.wide < 560 {
+		Container(Attrs(Row, Expand, Gap(8)), first)
+		Container(Attrs(Row, Expand, Gap(8)), second)
+		return
+	}
+	Container(Attrs(Row, Expand, Gap(8)), func() { first(); second() })
+}
+
+func input(name, placeholder, errText string, buf *string) (enter bool) {
+	attrs := DefaultTextInputAttrs()
+	attrs.Placeholder, attrs.Error, attrs.NoAutoFocus, attrs.MinWidth = placeholder, errText, true, 90
+	Container(Attrs(Grow(1)), func() {
+		NextAccessName(name)
+		TextInputExt(buf, attrs)
+		enter = HasFocusWithin() && GetFrameInput().Key == KeyEnter
+	})
+	return enter
+}
+
+// confirm asks before something happens, and reports the answer once.
+func confirm(open *bool, title, text, label string) bool {
+	return ConfirmDialogExt(open, title, "", DialogAttrs{Tone: ToneWarning, ConfirmLabel: label, Content: func() {
+		Container(Attrs(MaxWidth(300)), func() { Label(text, FontSize(12), MutedText) })
+	}})
+}
+
+// every asks for another frame after d and reports whether d has passed since
+// *last, which it then updates.
+func every(d time.Duration, last *time.Time) bool {
+	RequestNextFrameAfter(d)
+	if time.Since(*last) < d-50*time.Millisecond {
+		return false
+	}
+	*last = time.Now()
+	return true
 }

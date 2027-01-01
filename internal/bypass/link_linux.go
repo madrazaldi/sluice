@@ -2,8 +2,8 @@ package bypass
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
-	"os/exec"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -19,19 +19,57 @@ func findLink() (link, error) {
 	if err != nil || name == "" {
 		return link{}, errOffline
 	}
-	return describe(name, dnsServers(name))
+	l, err := describe(name, dnsServers(name))
+	l.net = network(name)
+	return l, err
+}
+
+func network(name string) (n Network) {
+	if out, err := output("nmcli", "-g", "GENERAL.CONNECTION", "device", "show", name); err == nil {
+		n.Name = strings.ReplaceAll(strings.TrimSpace(out), `\:`, ":")
+	}
+	routes, _ := os.ReadFile("/proc/net/route")
+	arp, _ := os.ReadFile("/proc/net/arp")
+	n.ID = parseNeighbor(string(arp), name, parseGateway(string(routes), name))
+	return n
+}
+
+// parseGateway finds the default route of an interface in /proc/net/route.
+func parseGateway(routes, name string) netip.Addr {
+	for _, l := range strings.Split(routes, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 8 || f[0] != name || f[1] != "00000000" || f[7] != "00000000" {
+			continue
+		}
+		var v uint32
+		if _, err := fmt.Sscanf(f[2], "%X", &v); err == nil && v != 0 {
+			return netip.AddrFrom4([4]byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)})
+		}
+	}
+	return netip.Addr{}
+}
+
+// parseNeighbor finds the hardware address of ip in /proc/net/arp.
+func parseNeighbor(arp, name string, ip netip.Addr) string {
+	for _, l := range strings.Split(arp, "\n") {
+		f := strings.Fields(l)
+		if len(f) == 6 && f[0] == ip.String() && f[5] == name && f[3] != "00:00:00:00:00:00" {
+			return strings.ToLower(f[3])
+		}
+	}
+	return ""
 }
 
 // dnsServers asks whatever manages the network. /etc/resolv.conf is no help: it
 // usually names a local stub or Tailscale's resolver.
 func dnsServers(name string) []string {
-	if out, err := exec.Command("resolvectl", "dns", name).Output(); err == nil {
-		if s := parseResolvectl(string(out)); len(s) > 0 {
+	if out, err := output("resolvectl", "dns", name); err == nil {
+		if s := parseResolvectl(out); len(s) > 0 {
 			return s
 		}
 	}
-	if out, err := exec.Command("nmcli", "-g", "IP4.DNS,IP6.DNS", "device", "show", name).Output(); err == nil {
-		if s := parseNmcli(string(out)); len(s) > 0 {
+	if out, err := output("nmcli", "-g", "IP4.DNS,IP6.DNS", "device", "show", name); err == nil {
+		if s := parseNmcli(out); len(s) > 0 {
 			return s
 		}
 	}

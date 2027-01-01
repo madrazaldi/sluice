@@ -1,0 +1,88 @@
+# Builds and publishes a release when a tag like v1.2.3 is pushed.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: ./scripts/package-linux.sh "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+
+  macos:
+    runs-on: macos-latest
+    env:
+      # Without these secrets, the app gets an ad-hoc signature, and macOS warns
+      # before it opens it for the first time.
+      CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }} # Developer ID Application, .p12, base64
+      CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      IDENTITY: ${{ secrets.MACOS_IDENTITY }}
+      NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+      NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+      NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Import the certificate
+        if: env.CERTIFICATE != ''
+        run: |
+          keychain="$RUNNER_TEMP/sign.keychain-db"
+          password="$(openssl rand -hex 16)"
+          printf %s "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/cert.p12"
+      - name: Build
+        run: VERSION="${GITHUB_REF_NAME#v}" ARCHS="arm64 amd64" ./scripts/bundle-macos.sh
+      - name: Notarize
+        if: env.CERTIFICATE != '' && env.NOTARY_APPLE_ID != ''
+        run: |
+          ditto -c -k --keepParent dist/sluice.app dist/notarize.zip
+          xcrun notarytool submit dist/notarize.zip --wait \
+            --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+          xcrun stapler staple dist/sluice.app
+      - run: ditto -c -k --keepParent dist/sluice.app dist/sluice-macos.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/sluice-macos.zip
+
+  publish:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        working-directory: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -- * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- *

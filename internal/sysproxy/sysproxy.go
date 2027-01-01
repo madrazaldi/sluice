@@ -109,29 +109,43 @@ func (m *Manager) save(b map[string]settings) error {
 	return config.WriteFile(m.path, j)
 }
 
+// Target is a place with its own proxy settings, like a network service, and why
+// they could not be changed, if so.
+type Target struct {
+	Name  string `json:"name"`
+	Error string `json:"error,omitempty"`
+}
+
 // Engage makes url the system's PAC file on every target that does not use it
-// yet. It succeeds if at least one target uses it afterwards.
-func (m *Manager) Engage(url string) error {
+// yet. It succeeds if at least one target uses it afterwards; the others are
+// reported in the result.
+func (m *Manager) Engage(url string) ([]Target, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	backup, err := m.load()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	targets, err := m.b.targets()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ok := false
 	var errs []error
+	var report []Target
+	failed := func(t string, err error) {
+		errs = append(errs, err)
+		report = append(report, Target{t, err.Error()})
+	}
 	for _, t := range targets {
 		cur, err := m.b.read(t)
 		if err != nil {
-			errs = append(errs, err)
+			failed(t, err)
 			continue
 		}
 		if cur["url"] == url {
 			ok = true
+			report = append(report, Target{Name: t})
 			continue
 		}
 		if !m.owns(cur) {
@@ -141,22 +155,23 @@ func (m *Manager) Engage(url string) error {
 				backup[t] = cur
 			}
 			if err := m.save(backup); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if err := m.b.apply(t, url); err != nil {
-			errs = append(errs, err)
+			failed(t, err)
 			continue
 		}
 		ok = true
+		report = append(report, Target{Name: t})
 	}
 	if ok {
-		return nil
+		return report, nil
 	}
 	if len(targets) == 0 {
-		return errors.New("no supported system proxy settings found")
+		return nil, errors.New("no supported system proxy settings found")
 	}
-	return errors.Join(errs...)
+	return report, errors.Join(errs...)
 }
 
 // Restore puts back the settings saved by Engage, in this process or an earlier
@@ -197,6 +212,12 @@ func (m *Manager) Restore() error {
 	// What is left failed, or belongs to a target that is not available now,
 	// such as a disabled network service.
 	return errors.Join(append(errs, m.save(backup))...)
+}
+
+// Supported returns the names of the settings that can be changed here.
+func Supported() []string {
+	t, _ := platformBackend().targets()
+	return t
 }
 
 // run executes a command; tests replace it.

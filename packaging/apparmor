@@ -1,0 +1,10 @@
+# Ubuntu 23.10 and later only let programs with a profile create user
+# namespaces, which "sluice run" needs. This allows it and restricts nothing.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile sluice /usr/bin/sluice flags=(unconfined) {
+  userns,
+
+  include if exists <local/sluice>
+}

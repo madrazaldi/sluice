@@ -22,8 +22,12 @@ type menu struct {
 	app *app.App
 
 	status, detail   *systray.MenuItem
+	newer            *systray.MenuItem
 	enabled          *systray.MenuItem
+	pause, resume    *systray.MenuItem
 	include, exclude *systray.MenuItem
+	profile          *systray.MenuItem
+	profiles         []*systray.MenuItem // created as needed, then reused
 
 	icon look
 }
@@ -74,14 +78,29 @@ func (m *menu) build(quit func()) {
 	systray.AddSeparator()
 	m.enabled = systray.AddMenuItemCheckbox("Split tunneling on", "", false)
 	onClick(m.enabled, func() { m.do(ipc.Command{Op: ipc.OpEnable, Enabled: !m.enabled.Checked()}) })
+	m.pause = systray.AddMenuItem("Pause: use the exit node for everything", "")
+	for _, p := range []struct {
+		title   string
+		minutes int
+	}{{"For 5 minutes", 5}, {"For 15 minutes", 15}, {"For an hour", 60}} {
+		onClick(m.pause.AddSubMenuItem(p.title, ""), func() { m.do(ipc.Command{Op: ipc.OpPause, Minutes: p.minutes}) })
+	}
+	m.resume = systray.AddMenuItem("Resume now", "")
+	onClick(m.resume, func() { m.do(ipc.Command{Op: ipc.OpPause}) })
+	m.resume.Hide()
 	systray.AddSeparator()
 	m.include = systray.AddMenuItemCheckbox("Include: only listed use the exit node", "", false)
 	onClick(m.include, func() { m.do(ipc.Command{Op: ipc.OpMode, Mode: rules.Include}) })
 	m.exclude = systray.AddMenuItemCheckbox("Exclude: all but listed use the exit node", "", false)
 	onClick(m.exclude, func() { m.do(ipc.Command{Op: ipc.OpMode, Mode: rules.Exclude}) })
+	m.profile = systray.AddMenuItem("Profile", "")
+	m.profile.Hide()
 	systray.AddSeparator()
-	settings := systray.AddMenuItem("Edit apps and sites…", "")
+	settings := systray.AddMenuItem("Open sluice…", "")
 	onClick(settings, func() { m.do(ipc.Command{Op: ipc.OpSettings}) })
+	m.newer = systray.AddMenuItem("", "")
+	onClick(m.newer, func() { m.do(ipc.Command{Op: ipc.OpSettings}) })
+	m.newer.Hide()
 	onClick(systray.AddMenuItem("Quit sluice", ""), quit)
 }
 
@@ -109,18 +128,55 @@ func (m *menu) update(s *ipc.State) {
 			detail = "This computer offers itself as an exit node"
 		}
 	}
-	m.detail.SetTitle(detail)
-	if detail != "" {
-		m.detail.Show()
-	} else {
-		m.detail.Hide()
+	if detail == "" && len(s.Warnings) > 0 {
+		detail = s.Warnings[0].Title
 	}
+	m.detail.SetTitle(detail)
+	show(m.detail, detail != "")
+	if s.Update != nil {
+		m.newer.SetTitle("Version " + s.Update.Version + " is available…")
+	}
+	show(m.newer, s.Update != nil)
 
 	check(m.enabled, s.Enabled)
+	show(m.pause, s.Enabled && s.PausedUntil == nil)
+	show(m.resume, s.Enabled && s.PausedUntil != nil)
+	m.showProfiles(s)
 	check(m.include, s.Mode == rules.Include)
 	check(m.exclude, s.Mode == rules.Exclude)
 
 	m.setIcon(look{open: s.Splitting(), alert: !ok})
+}
+
+func show(i *systray.MenuItem, on bool) {
+	if on {
+		i.Show()
+	} else {
+		i.Hide()
+	}
+}
+
+func (m *menu) showProfiles(s *ipc.State) {
+	names := s.ProfileNames()
+	show(m.profile, len(names) > 1)
+	m.profile.SetTitle("Profile: " + s.Title())
+	for i, n := range names {
+		if i == len(m.profiles) {
+			item := m.profile.AddSubMenuItemCheckbox("", "", false)
+			m.profiles = append(m.profiles, item)
+			onClick(item, func() {
+				now := m.app.State(context.Background(), 0)
+				if names := now.ProfileNames(); i < len(names) {
+					m.do(ipc.Command{Op: ipc.OpProfile, Name: names[i]})
+				}
+			})
+		}
+		m.profiles[i].SetTitle(n)
+		check(m.profiles[i], n == s.Title())
+	}
+	for i, item := range m.profiles {
+		show(item, i < len(names))
+	}
 }
 
 func (m *menu) setIcon(l look) {

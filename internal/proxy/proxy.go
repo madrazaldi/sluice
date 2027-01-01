@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,10 +40,12 @@ type Server struct {
 	Bypass DialFunc // around the exit node
 	System DialFunc // as any other program would connect
 	// Lookup identifies the program behind a client connection.
-	Lookup func(clientPort, serverPort uint16) rules.App
+	Lookup func(client, server netip.AddrPort) rules.App
 	Token  string
 	// PAC handles requests addressed to the proxy itself.
 	PAC http.Handler
+	// History records what was connected, and how.
+	History History
 
 	rules atomic.Pointer[rules.Set] // nil: nothing bypasses the exit node
 	addr  *net.TCPAddr
@@ -51,6 +54,7 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[*session]struct{}
+	seen  map[string]bool // programs that used the proxy
 }
 
 // session is one proxied byte stream, or an HTTP client's connection.
@@ -204,8 +208,32 @@ func (s *Server) app(c net.Conn) func() rules.App {
 		if !ok || s.Lookup == nil {
 			return rules.App{}
 		}
-		return s.Lookup(uint16(client.Port), uint16(s.addr.Port))
+		a := s.Lookup(unmap(client.AddrPort()), unmap(s.addr.AddrPort()))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.seen == nil {
+			s.seen = map[string]bool{}
+		}
+		for _, p := range a.Paths {
+			s.seen[p] = true
+		}
+		return a
 	})
+}
+
+func unmap(a netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(a.Addr().Unmap(), a.Port()) }
+
+// Used reports whether a program that matches the app rule has ever connected to
+// the proxy.
+func (s *Server) Used(rule string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p := range s.seen {
+		if rules.MatchApp(rule, rules.App{Paths: []string{p}}) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) validAuth(user, pass string) bool {
@@ -255,14 +283,43 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if d.Bypass {
 		tr = s.bypassTr
 	}
+	port := r.URL.Port()
+	if port == "" {
+		port = "80"
+	}
+	rec := s.History.Add("http", r.URL.Hostname(), port, d, app)
+	var failed error
+	defer func() { rec.Close(failed) }()
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = counter{ReadCloser: r.Body, count: rec.Sent}
+	}
+	w = countingWriter{w, rec}
 	(&httputil.ReverseProxy{
 		Transport:     tr,
 		Rewrite:       func(*httputil.ProxyRequest) {}, // adds no forwarding headers
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
-		ErrorHandler:  func(w http.ResponseWriter, _ *http.Request, err error) { badGateway(w, d, err) },
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			failed = err
+			badGateway(w, d, err)
+		},
 	}).ServeHTTP(w, r.WithContext(ctx))
 }
+
+// countingWriter counts the body of a response.
+type countingWriter struct {
+	http.ResponseWriter
+	rec *record
+}
+
+func (w countingWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.rec.Received(n)
+	return n, err
+}
+
+// Unwrap lets http.ResponseController flush and hijack.
+func (w countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // trackRequest decides on a request and registers it, so that ctx ends when the
 // rules no longer agree with the decision.
@@ -289,13 +346,15 @@ func badGateway(w http.ResponseWriter, d rules.Decision, err error) {
 }
 
 func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request, app func() rules.App, forced bool) {
-	host, _, err := net.SplitHostPort(r.Host)
+	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		http.Error(w, "sluice: bad CONNECT target", http.StatusBadRequest)
 		return
 	}
 	d := s.decide(host, app, forced)
+	rec := s.History.Add("tcp", host, port, d, app)
 	up, err := s.dialer(d.Bypass)(r.Context(), "tcp", r.Host)
+	defer func() { rec.Close(err) }()
 	if err != nil {
 		badGateway(w, d, err)
 		return
@@ -309,11 +368,11 @@ func (s *Server) serveConnect(w http.ResponseWriter, r *http.Request, app func()
 	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
 	}
-	s.splice(&peekedConn{c, rw.Reader}, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass})
+	s.splice(&peekedConn{c, rw.Reader}, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass}, rec)
 }
 
 // splice copies in both directions until both sides are done.
-func (s *Server) splice(client, up net.Conn, x *session) {
+func (s *Server) splice(client, up net.Conn, x *session, rec *record) {
 	x.close = func() { client.Close(); up.Close() }
 	defer s.track(x)()
 	// The rules may have changed between deciding and tracking.
@@ -321,13 +380,13 @@ func (s *Server) splice(client, up net.Conn, x *session) {
 		return
 	}
 	var wg sync.WaitGroup
-	wg.Go(func() { halfCopy(up, client) })
-	wg.Go(func() { halfCopy(client, up) })
+	wg.Go(func() { halfCopy(up, client, rec.Sent) })
+	wg.Go(func() { halfCopy(client, up, rec.Received) })
 	wg.Wait()
 }
 
-func halfCopy(dst, src net.Conn) {
-	_, err := io.Copy(dst, src)
+func halfCopy(dst, src net.Conn, count func(int)) {
+	_, err := io.Copy(counter{Writer: dst, count: count}, struct{ io.Reader }{src})
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil {
 		cw.CloseWrite()
 		return
@@ -336,7 +395,7 @@ func halfCopy(dst, src net.Conn) {
 	src.Close()
 }
 
-// SOCKS5 (RFC 1928, RFC 1929), CONNECT only.
+// SOCKS5 (RFC 1928, RFC 1929), CONNECT and UDP ASSOCIATE.
 const (
 	socksOK          = 0
 	socksFailure     = 1
@@ -381,16 +440,23 @@ func (s *Server) serveSOCKS(c *peekedConn) {
 	if _, err := io.ReadFull(c, port[:]); err != nil {
 		return
 	}
-	if h[1] != 1 {
+	if h[1] != 1 && h[1] != 3 {
 		reply(socksBadCommand)
 		return
 	}
 	c.SetReadDeadline(time.Time{})
 	app := s.app(c)
+	if h[1] == 3 {
+		s.serveUDP(c, app, forced)
+		return
+	}
 	d := s.decide(host, app, forced)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	up, err := s.dialer(d.Bypass)(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
+	portStr := strconv.Itoa(int(port[0])<<8 | int(port[1]))
+	rec := s.History.Add("tcp", host, portStr, d, app)
+	up, err := s.dialer(d.Bypass)(ctx, "tcp", net.JoinHostPort(host, portStr))
+	defer func() { rec.Close(err) }()
 	if err != nil {
 		reply(socksUnreachable)
 		return
@@ -399,7 +465,7 @@ func (s *Server) serveSOCKS(c *peekedConn) {
 	if reply(socksOK) != nil {
 		return
 	}
-	s.splice(c, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass})
+	s.splice(c, up, &session{host: host, app: app, forced: forced, bypass: d.Bypass}, rec)
 }
 
 func readBytes(r io.Reader) ([]byte, error) {

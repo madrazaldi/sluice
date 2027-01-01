@@ -1,0 +1,29 @@
+# Used by scripts/package-linux.sh, which sets the variables.
+name: sluice
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+maintainer: madrazaldi <https://github.com/madrazaldi/sluice/issues>
+description: |
+  Split tunneling for Tailscale exit nodes.
+  Chosen apps and sites go around the exit node, or are the only ones to use it.
+homepage: https://github.com/madrazaldi/sluice
+license: MIT
+suggests:
+  - nftables
+contents:
+  - src: dist/linux-${ARCH}/sluice
+    dst: /usr/bin/sluice
+    expand: true
+  - src: packaging/sluice.desktop
+    dst: /usr/share/applications/sluice.desktop
+  - src: dist/sluice.png
+    dst: /usr/share/icons/hicolor/256x256/apps/sluice.png
+  - src: packaging/apparmor
+    dst: /usr/share/sluice/apparmor
+  - src: LICENSE
+    dst: /usr/share/licenses/sluice/LICENSE
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh

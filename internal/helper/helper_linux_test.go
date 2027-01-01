@@ -2,6 +2,7 @@ package helper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/madrazaldi/sluice/internal/rules"
 )
@@ -344,6 +347,57 @@ func TestPolicy(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s %v: %d; want %d", c.mode, c.list, got, c.want)
 		}
+	}
+}
+
+// What a connection has queued must not be sent later, by another way.
+func TestAbortDropsQueue(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	far, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer far.Close()
+	sent := 0
+	c.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	for err == nil { // nobody reads
+		var n int
+		n, err = c.Write(make([]byte, 1<<20))
+		sent += n
+	}
+	c.SetWriteDeadline(time.Time{})
+	raw, err := c.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reading := make(chan error, 1)
+	go func() { _, err := c.Read(make([]byte, 1)); reading <- err }()
+	raw.Control(func(fd uintptr) {
+		if n, _ := unix.IoctlGetInt(int(fd), unix.SIOCOUTQ); n == 0 {
+			t.Error("nothing was queued")
+		}
+		if err := abort(int(fd)); err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case <-reading:
+	case <-time.After(time.Second):
+		t.Error("a reader was not woken up")
+	}
+	far.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got, err := io.Copy(io.Discard, far)
+	if !errors.Is(err, unix.ECONNRESET) || got >= int64(sent) {
+		t.Errorf("the other side got %d of %d bytes, %v", got, sent, err)
 	}
 }
 

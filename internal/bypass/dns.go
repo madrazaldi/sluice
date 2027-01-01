@@ -256,9 +256,12 @@ func (d *Dialer) Exchange(ctx context.Context, network string, query []byte) ([]
 		m.Response, m.RecursionAvailable, m.Additionals = true, true, nil
 		return m.Pack()
 	}
+	d.mu.Lock()
+	strict := d.strict
+	d.mu.Unlock()
 	// Silent servers must leave time for the fallback.
 	first, cancel := ctx, context.CancelFunc(func() {})
-	if t, ok := ctx.Deadline(); ok {
+	if t, ok := ctx.Deadline(); ok && !strict {
 		first, cancel = context.WithTimeout(ctx, time.Until(t)/2)
 	}
 	defer cancel()
@@ -267,9 +270,6 @@ func (d *Dialer) Exchange(ctx context.Context, network string, query []byte) ([]
 		d.setFellBack(false)
 		return b, nil
 	}
-	d.mu.Lock()
-	strict := d.strict
-	d.mu.Unlock()
 	if strict || ctx.Err() != nil {
 		return b, err
 	}

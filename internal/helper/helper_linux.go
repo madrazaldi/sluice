@@ -23,6 +23,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/madrazaldi/sluice/internal/proc"
 	"github.com/madrazaldi/sluice/internal/rules"
@@ -302,11 +303,43 @@ func closeSockets() error {
 			return err
 		}
 		for _, e := range fds {
-			if fd, err := strconv.Atoi(e.Name()); err == nil && remote(fd) {
-				unix.Shutdown(fd, unix.SHUT_RDWR)
+			n, err := strconv.Atoi(e.Name())
+			if err != nil {
+				continue
+			}
+			// The number may be reused at any time; a duplicate stays the same.
+			fd, err := unix.FcntlInt(uintptr(n), unix.F_DUPFD_CLOEXEC, 0)
+			if errors.Is(err, unix.EBADF) {
+				continue // closed meanwhile
+			} else if err != nil {
+				return err
+			}
+			if remote(fd) {
+				err = abort(fd)
+			}
+			unix.Close(fd)
+			if err != nil {
+				return fmt.Errorf("closing an earlier connection: %w", err)
 			}
 		}
 	}
+	return nil
+}
+
+// abort ends a connection without sending what is still queued.
+func abort(fd int) error {
+	kind, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return err
+	}
+	if kind == unix.SOCK_STREAM {
+		none := unix.RawSockaddr{Family: unix.AF_UNSPEC}
+		if _, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(fd), uintptr(unsafe.Pointer(&none)), unsafe.Sizeof(none)); errno != 0 {
+			return errno
+		}
+	}
+	// Wakes up whoever uses it. The error says that it is not connected.
+	unix.Shutdown(fd, unix.SHUT_RDWR)
 	return nil
 }
 

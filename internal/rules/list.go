@@ -102,7 +102,12 @@ func ParseSites(text string) (List, error) {
 	for _, line := range strings.Split(text, "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ';' }) {
-			part = strings.ReplaceAll(part, "\t", " ")
+			part = strings.Map(func(r rune) rune {
+				if unicode.IsSpace(r) {
+					return ' '
+				}
+				return r
+			}, part)
 			fields := strings.Fields(part)
 			if strings.Contains(part, " @") || strings.HasPrefix(strings.TrimLeft(part, " !"), "@") {
 				fields = []string{part} // "SITE @APP" is one rule

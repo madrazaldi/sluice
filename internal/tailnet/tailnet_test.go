@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"testing"
 
 	"tailscale.com/ipn"
@@ -82,12 +83,19 @@ func TestInternal(t *testing.T) {
 // may be assumed.
 func TestDNSConfigFailure(t *testing.T) {
 	st := sample()
+	const noStatus, stopped = -1, -2
 	code, name := http.StatusOK, ""
 	mux := http.NewServeMux()
 	reply := func(v any) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(v) }
 	}
-	mux.HandleFunc("/localapi/v0/status", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(st) })
+	mux.HandleFunc("/localapi/v0/status", func(w http.ResponseWriter, r *http.Request) {
+		if code == noStatus {
+			http.Error(w, "failed", 500)
+			return
+		}
+		json.NewEncoder(w).Encode(st)
+	})
 	mux.HandleFunc("/localapi/v0/prefs", reply(&ipn.Prefs{ExitNodeID: "exit", CorpDNS: true}))
 	mux.HandleFunc("/localapi/v0/dns-config", func(w http.ResponseWriter, r *http.Request) {
 		if code != http.StatusOK {
@@ -96,11 +104,16 @@ func TestDNSConfigFailure(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(&tailcfg.DNSConfig{Routes: map[string][]*dnstype.Resolver{name: nil}})
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.SetKeepAlivesEnabled(false)
+	srv.Start()
 	defer srv.Close()
 	w := New(func() {})
 	w.client.OmitAuth = true
 	w.client.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if code == stopped { // nothing listens on the socket
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(t.TempDir(), "sock"))
+		}
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 	for _, c := range []struct {
@@ -111,17 +124,32 @@ func TestDNSConfigFailure(t *testing.T) {
 		{"unknown at first", "corp.example", 503, false, false, true},
 		{"read", "other.example", 200, true, false, false},
 		{"changed but unreadable", "corp.example", 503, false, false, true},
+		{"then no status either", "corp.example", noStatus, false, false, true},
+		{"not running", "corp.example", stopped, false, false, false},
 		{"read again", "corp.example", 200, true, true, false},
 		{"older client", "corp.example", 404, true, false, false},
 	} {
 		name, code = c.split, c.code
 		ok := w.update(t.Context())
 		internal, err := w.InternalName("a.corp.example")
-		if ok != c.ok || internal != c.internal || (err != nil) != c.unknown || (w.Status().Error != "") != c.unknown {
+		if ok != c.ok || internal != c.internal || (err != nil) != c.unknown || (c.unknown && w.Status().Error == "") {
 			t.Errorf("%s: update %v, internal %v, %v; status %+v", c.name, ok, internal, err, w.Status())
 		}
-		if p := w.Status().Phase; p != Active {
+		want := Active
+		if c.code < 0 {
+			want = Unavailable
+		}
+		if p := w.Status().Phase; p != want {
 			t.Errorf("%s: phase %s", c.name, p)
 		}
+	}
+}
+
+// The real client library must report a missing socket in a recognizable way.
+func TestNotRunning(t *testing.T) {
+	w := New(func() {})
+	w.client.Socket, w.client.UseSocketOnly = filepath.Join(t.TempDir(), "sock"), true
+	if _, err := w.client.Status(t.Context()); err == nil || !notRunning(err) {
+		t.Errorf("not recognized: %v", err)
 	}
 }

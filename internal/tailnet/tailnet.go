@@ -4,11 +4,14 @@ package tailnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"tailscale.com/client/local"
@@ -158,9 +161,8 @@ func (w *Watcher) update(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var next Status
-	w.mu.Lock()
-	routes, names := w.routes, w.names
-	w.mu.Unlock()
+	var routes []netip.Prefix
+	var names []string
 	var namesErr error
 	st, err := w.client.Status(ctx)
 	var prefs *ipn.Prefs
@@ -169,21 +171,21 @@ func (w *Watcher) update(ctx context.Context) bool {
 	}
 	if err != nil {
 		next = Status{Phase: Unavailable, Error: err.Error()}
+		if !notRunning(err) {
+			namesErr = fmt.Errorf("cannot read Tailscale's state: %w", err)
+		}
 	} else {
 		next = describe(st, prefs)
 		routes = subnets(st, prefs)
 		if next.Phase == Disconnected || !prefs.CorpDNS {
-			names = nil
+			// The tailnet resolves nothing.
 		} else if c, derr := w.client.DNSConfig(ctx); derr == nil {
 			names = splitNames(c)
-		} else if strings.HasPrefix(derr.Error(), "404 ") {
-			// Older clients lack this call. Their split DNS names then only
-			// work where a rule or the exit node does not get in the way.
-			names = nil
-		} else {
+		} else if !strings.HasPrefix(derr.Error(), "404 ") {
 			err = fmt.Errorf("cannot read Tailscale's DNS settings: %w", derr)
-			names, namesErr, next.Error = nil, err, err.Error()
-		}
+			namesErr, next.Error = err, err.Error()
+		} // Older clients lack this call. Their split DNS names then only work
+		// where a rule or the exit node does not get in the way.
 	}
 	w.mu.Lock()
 	changed := w.status != next
@@ -194,6 +196,12 @@ func (w *Watcher) update(ctx context.Context) bool {
 		w.onChange()
 	}
 	return err == nil
+}
+
+// notRunning reports whether err means that there is no client to talk to, as
+// opposed to one that does not answer properly.
+func notRunning(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, fs.ErrNotExist)
 }
 
 func describe(st *ipnstate.Status, prefs *ipn.Prefs) Status {

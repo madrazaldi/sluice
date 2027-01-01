@@ -88,35 +88,41 @@ func (desktops) read(t string) (settings, error) {
 
 func (desktops) apply(t, url string) error {
 	if t == kde {
-		return writeKDE(kdePAC, url)
+		return writeKDE(kv{"Proxy Config Script", url}, kv{"ProxyType", kdePAC})
 	}
-	return writeGNOME("'auto'", "'"+url+"'")
+	return writeGNOME(kv{"autoconfig-url", "'" + url + "'"}, kv{"mode", "'auto'"})
 }
 
 func (desktops) restore(t string, s settings) error {
 	if t == kde {
-		return writeKDE(s["type"], s["script"])
+		return writeKDE(kv{"ProxyType", s["type"]}, kv{"Proxy Config Script", s["script"]})
 	}
 	if s == nil {
 		s = settings{"mode": "'none'", "autoconfig-url": "''"}
 	}
-	return writeGNOME(s["mode"], s["autoconfig-url"])
+	return writeGNOME(kv{"mode", s["mode"]}, kv{"autoconfig-url", s["autoconfig-url"]})
 }
 
-func writeGNOME(mode, url string) error {
-	if _, err := run("gsettings", "set", gschema, "autoconfig-url", url); err != nil {
-		return err
+// kv is one setting. The order of writing matters in case the second one fails:
+// apply writes the URL first, so that a PAC file is never active without one.
+// restore writes the mode first, so that our URL is either still active, and
+// restoring can be tried again, or has no effect any more.
+type kv struct{ key, value string }
+
+func writeGNOME(list ...kv) error {
+	for _, x := range list {
+		if _, err := run("gsettings", "set", gschema, x.key, x.value); err != nil {
+			return err
+		}
 	}
-	_, err := run("gsettings", "set", gschema, "mode", mode)
-	return err
+	return nil
 }
 
-func writeKDE(typ, script string) error {
-	if err := kwrite("Proxy Config Script", script); err != nil {
-		return err
-	}
-	if err := kwrite("ProxyType", typ); err != nil {
-		return err
+func writeKDE(list ...kv) error {
+	for _, x := range list {
+		if err := kwrite(x.key, x.value); err != nil {
+			return err
+		}
 	}
 	// Tell running KDE programs. Browsers watch the file instead.
 	run("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:")

@@ -4,6 +4,7 @@ package tailnet
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ const (
 // Status describes the Tailscale client.
 type Status struct {
 	Phase Phase  `json:"phase"`
-	Error string `json:"error,omitempty"` // why it is unavailable
+	Error string `json:"error,omitempty"` // why it is unavailable, or what could not be read
 
 	// The exit node, while Active.
 	Exit    string `json:"exit,omitempty"` // name of the node
@@ -59,6 +60,10 @@ type Watcher struct {
 	status Status
 	routes []netip.Prefix // subnets reached through the tailnet
 	names  []string       // domains resolved by the tailnet's own DNS servers
+	// namesOf is the tailnet that names belongs to, and namesErr is set while
+	// the names are unknown.
+	namesOf  string
+	namesErr error
 }
 
 // New returns a Watcher that calls onChange whenever Status changes.
@@ -73,11 +78,15 @@ func (w *Watcher) Status() Status {
 	return w.status
 }
 
-// InternalName reports whether the tailnet has its own DNS servers for host.
-func (w *Watcher) InternalName(host string) bool {
+// InternalName reports whether the tailnet has its own DNS servers for host. It
+// fails while that is unknown; other DNS servers must not be asked then.
+func (w *Watcher) InternalName(host string) (bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return slices.ContainsFunc(w.names, func(n string) bool { return host == n || strings.HasSuffix(host, "."+n) })
+	if w.namesErr != nil {
+		return false, w.namesErr
+	}
+	return slices.ContainsFunc(w.names, func(n string) bool { return host == n || strings.HasSuffix(host, "."+n) }), nil
 }
 
 // InternalAddr reports whether ip belongs to a subnet behind a tailnet device.
@@ -145,13 +154,14 @@ func (w *Watcher) listen(ctx context.Context, wake chan<- struct{}) {
 	}
 }
 
-// update reads the client's state and reports whether it could be reached.
+// update reads the client's state and reports whether all of it could be read.
 func (w *Watcher) update(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var next Status
-	var routes []netip.Prefix
-	var names []string
+	w.mu.Lock()
+	routes, names, namesOf, namesErr := w.routes, w.names, w.namesOf, w.namesErr
+	w.mu.Unlock()
 	st, err := w.client.Status(ctx)
 	var prefs *ipn.Prefs
 	if err == nil {
@@ -162,22 +172,40 @@ func (w *Watcher) update(ctx context.Context) bool {
 	} else {
 		next = describe(st, prefs)
 		routes = subnets(st, prefs)
-		if prefs.CorpDNS {
+		if next.Phase == Disconnected || !prefs.CorpDNS {
+			names, namesOf, namesErr = nil, "", nil
+		} else if c, derr := w.client.DNSConfig(ctx); derr == nil {
+			names, namesOf, namesErr = splitNames(c), tailnetOf(st), nil
+		} else if strings.HasPrefix(derr.Error(), "404 ") {
 			// Older clients lack this call. Their split DNS names then only
 			// work where a rule or the exit node does not get in the way.
-			if c, err := w.client.DNSConfig(ctx); err == nil {
-				names = splitNames(c)
+			names, namesOf, namesErr = nil, "", nil
+		} else {
+			err = derr // try again soon; until then the last known names will do
+			if of := tailnetOf(st); of == "" || of != namesOf {
+				names, namesOf = nil, ""
+				namesErr = fmt.Errorf("cannot read Tailscale's DNS settings: %w", derr)
+				next.Error = namesErr.Error()
 			}
 		}
 	}
 	w.mu.Lock()
 	changed := w.status != next
-	w.status, w.routes, w.names = next, routes, names
+	w.status, w.routes = next, routes
+	w.names, w.namesOf, w.namesErr = names, namesOf, namesErr
 	w.mu.Unlock()
 	if changed {
 		w.onChange()
 	}
 	return err == nil
+}
+
+// tailnetOf identifies the tailnet and this device's place in it.
+func tailnetOf(st *ipnstate.Status) string {
+	if st.CurrentTailnet == nil || st.Self == nil {
+		return ""
+	}
+	return st.CurrentTailnet.Name + " " + string(st.Self.ID)
 }
 
 func describe(st *ipnstate.Status, prefs *ipn.Prefs) Status {

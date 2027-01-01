@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -239,12 +240,24 @@ func runProgram(dir string, c *ipc.Client, args []string) (int, error) {
 		return 127, err
 	}
 	auth := proxy.Username + ":" + store.Token("proxy") + "@" + s.ProxyAddr
-	env := os.Environ()
-	for k, v := range map[string]string{
+	return 126, syscall.Exec(path, args, withProxy(os.Environ(), auth))
+}
+
+// withProxy returns env with the proxy variables pointing at auth, which is
+// "user:password@host:port". Existing ones are removed: many programs use the
+// first of two entries with the same name.
+func withProxy(env []string, auth string) []string {
+	vars := map[string]string{
 		"http_proxy": "http://" + auth, "https_proxy": "http://" + auth, "all_proxy": "socks5h://" + auth,
 		"no_proxy": "localhost,127.0.0.1,::1",
-	} {
+	}
+	env = slices.DeleteFunc(slices.Clone(env), func(e string) bool {
+		k, _, _ := strings.Cut(e, "=")
+		_, ok := vars[strings.ToLower(k)]
+		return ok
+	})
+	for k, v := range vars {
 		env = append(env, k+"="+v, strings.ToUpper(k)+"="+v)
 	}
-	return 126, syscall.Exec(path, args, env)
+	return env
 }

@@ -48,14 +48,14 @@ func (services) read(t string) (settings, error) {
 		switch k {
 		case "URL":
 			if v != "(null)" {
-				s["saved"] = v
+				s[savedURL] = v
 			}
 		case "Enabled":
 			s["enabled"] = v
 		}
 	}
 	if s["enabled"] == "Yes" {
-		s["url"] = s["saved"]
+		s["url"] = s[savedURL]
 	}
 	return s, nil
 }
@@ -65,8 +65,10 @@ func (services) apply(t, url string) error {
 	return err
 }
 
+// restore needs two steps to put back an inactive URL, because setting one also
+// enables it; see interrupted.
 func (services) restore(t string, s settings) error {
-	if u := s["saved"]; u != "" {
+	if u := s[savedURL]; u != "" {
 		if _, err := ns("-setautoproxyurl", t, u); err != nil {
 			return err
 		}

@@ -249,14 +249,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "This is sluice's proxy port, not a website.", http.StatusBadRequest)
 		return
 	}
-	d := s.decide(r.URL.Hostname(), app, forced)
+	ctx, d, done := s.trackRequest(r.Context(), r.URL.Hostname(), app, forced)
+	defer done()
 	tr := s.systemTr
 	if d.Bypass {
 		tr = s.bypassTr
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	defer s.track(&session{r.URL.Hostname(), app, forced, d.Bypass, cancel})()
 	(&httputil.ReverseProxy{
 		Transport:     tr,
 		Rewrite:       func(*httputil.ProxyRequest) {}, // adds no forwarding headers
@@ -264,6 +262,22 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		ErrorLog:      log.New(io.Discard, "", 0),
 		ErrorHandler:  func(w http.ResponseWriter, _ *http.Request, err error) { badGateway(w, d, err) },
 	}).ServeHTTP(w, r.WithContext(ctx))
+}
+
+// trackRequest decides on a request and registers it, so that ctx ends when the
+// rules no longer agree with the decision.
+func (s *Server) trackRequest(parent context.Context, host string, app func() rules.App, forced bool) (ctx context.Context, d rules.Decision, done func()) {
+	for {
+		d = s.decide(host, app, forced)
+		ctx, cancel := context.WithCancel(parent)
+		untrack := s.track(&session{host, app, forced, d.Bypass, cancel})
+		done = func() { untrack(); cancel() }
+		// The rules may have changed between deciding and tracking.
+		if s.decide(host, app, forced).Bypass == d.Bypass {
+			return ctx, d, done
+		}
+		done()
+	}
 }
 
 func badGateway(w http.ResponseWriter, d rules.Decision, err error) {

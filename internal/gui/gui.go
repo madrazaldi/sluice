@@ -53,6 +53,9 @@ type view struct {
 	apps    []string // running programs
 	enabled bool     // bound to the controls
 	mode    rules.Mode
+	// switching is set while a mode change is pending. Edits wait for it, or
+	// they would end up in the list of the other mode.
+	switching bool
 }
 
 // Run shows the window until the user closes it.
@@ -106,7 +109,10 @@ func (v *view) set(s ipc.State) {
 		v.refreshApps()
 	}
 	v.s = s
-	v.enabled, v.mode = s.Enabled, s.Mode
+	v.enabled = s.Enabled
+	if !v.switching {
+		v.mode = s.Mode
+	}
 }
 
 // do runs a command without blocking the UI. done gets the error text, or "".
@@ -249,13 +255,19 @@ func (v *view) modePicker() {
 	heading("Mode", "")
 	attrs := DefaultSegmentedControlAttrs()
 	attrs.Expand = true
+	attrs.Disabled = v.switching
 	NextAccessName("mode")
 	if SegmentedControlExt(&v.mode, attrs, func() {
 		SegmentedCell("Include", rules.Include)
 		SegmentedCell("Exclude", rules.Exclude)
 	}) && v.mode != v.s.Mode {
 		v.site, v.app, v.siteErr, v.appErr = "", "", "", ""
-		v.do(ipc.Command{Op: ipc.OpMode, Mode: v.mode}, v.setErr)
+		// The lists shown are still those of the previous mode until the reply.
+		v.switching = true
+		v.do(ipc.Command{Op: ipc.OpMode, Mode: v.mode}, func(err string) {
+			v.switching, v.mode = false, v.s.Mode
+			v.setErr(err)
+		})
 	}
 	text := "Only the sites and apps below use the exit node, plus apps that ignore the system proxy settings."
 	if v.mode == rules.Exclude {
@@ -283,14 +295,15 @@ func (v *view) entry(kind, name, placeholder string, buf, errText *string, extra
 		attrs.Placeholder = placeholder
 		attrs.NoAutoFocus = true
 		attrs.Error = *errText
+		attrs.Disabled = v.switching
 		submit := false
 		Container(Attrs(Grow(1)), func() {
 			NextAccessName(name)
 			TextInputExt(buf, attrs)
-			submit = HasFocusWithin() && GetFrameInput().Key == KeyEnter
+			submit = !v.switching && HasFocusWithin() && GetFrameInput().Key == KeyEnter
 		})
 		NextAccessName(name + "_add")
-		NextButtonDisabled(strings.TrimSpace(*buf) == "")
+		NextButtonDisabled(v.switching || strings.TrimSpace(*buf) == "")
 		if Button(IcoPlus, "Add") || submit {
 			v.add(kind, *buf, buf, errText)
 		}
@@ -322,7 +335,7 @@ func (v *view) list(kind string, items []string, icon IconGlyph, empty string, s
 				NextAccessName("remove")
 				NextAccessLabel("Remove " + title)
 				NextButtonType(ButtonGhost)
-				if CtrlButton(IcoTrash2, "", true) {
+				if CtrlButton(IcoTrash2, "", !v.switching) {
 					v.do(ipc.Command{Op: ipc.OpRemove, Mode: v.s.Mode, Kind: kind, Value: item}, v.setErr)
 				}
 			})
@@ -366,7 +379,7 @@ func (v *view) appList() {
 		picked := ""
 		NextAccessName("running")
 		if SelectExt(&picked, options, SelectAttrs{
-			Placeholder: "Running…", MinWidth: 110, Filterable: true, Disabled: len(options) == 0,
+			Placeholder: "Running…", MinWidth: 110, Filterable: true, Disabled: v.switching || len(options) == 0,
 		}) {
 			v.add(ipc.KindApp, picked, &v.app, &v.appErr)
 		}

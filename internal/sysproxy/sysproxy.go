@@ -22,6 +22,21 @@ import (
 // active PAC URL, or "" if none is active.
 type settings map[string]string
 
+const (
+	// savedURL is the key of a PAC URL that is configured, active or not. Only
+	// backends that cannot restore an inactive one without briefly activating
+	// it use this key.
+	savedURL = "saved"
+	// restoring is set in a backup once its restoration has begun.
+	restoring = "restoring"
+)
+
+// interrupted reports whether cur is what a restoration of backup leaves behind
+// if it fails halfway, rather than a change made by someone else.
+func interrupted(cur, backup settings) bool {
+	return backup[restoring] != "" && backup[savedURL] != "" && cur["url"] == backup[savedURL]
+}
+
 // backend reads and writes one kind of proxy settings. A target is a place that
 // has its own: a network service on macOS, a desktop on Linux.
 type backend interface {
@@ -33,7 +48,7 @@ type backend interface {
 
 // Manager applies and restores settings. It is safe for concurrent use.
 type Manager struct {
-	prefix string // identifies PAC URLs as ours
+	marker string // identifies PAC URLs as ours
 	path   string // backup file
 	b      backend
 
@@ -41,10 +56,13 @@ type Manager struct {
 }
 
 // New returns a Manager that keeps its backup at path and considers every PAC
-// URL starting with prefix its own.
-func New(path, prefix string) *Manager {
-	return &Manager{prefix: prefix, path: path, b: platformBackend()}
+// URL that contains marker its own. The marker must stay the same between runs,
+// also if the port changes, to recognize what a crashed process left behind.
+func New(path, marker string) *Manager {
+	return &Manager{marker: marker, path: path, b: platformBackend()}
 }
+
+func (m *Manager) owns(s settings) bool { return strings.Contains(s["url"], m.marker) }
 
 func (m *Manager) load() (map[string]settings, error) {
 	b, err := os.ReadFile(m.path)
@@ -101,8 +119,12 @@ func (m *Manager) Engage(url string) error {
 			ok = true
 			continue
 		}
-		if !strings.HasPrefix(cur["url"], m.prefix) {
-			backup[t] = cur
+		if !m.owns(cur) {
+			if interrupted(cur, backup[t]) {
+				delete(backup[t], restoring)
+			} else {
+				backup[t] = cur
+			}
 			if err := m.save(backup); err != nil {
 				return err
 			}
@@ -142,7 +164,14 @@ func (m *Manager) Restore() error {
 			errs = append(errs, err)
 			continue
 		}
-		if strings.HasPrefix(cur["url"], m.prefix) {
+		if m.owns(cur) || interrupted(cur, backup[t]) {
+			if b := backup[t]; b != nil && b[restoring] == "" {
+				b[restoring] = "yes"
+				if err := m.save(backup); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+			}
 			if err := m.b.restore(t, backup[t]); err != nil { // nil: turn off
 				errs = append(errs, err)
 				continue
@@ -150,11 +179,9 @@ func (m *Manager) Restore() error {
 		}
 		delete(backup, t)
 	}
-	if len(errs) > 0 {
-		errs = append(errs, m.save(backup))
-		return errors.Join(errs...)
-	}
-	return m.save(nil)
+	// What is left failed, or belongs to a target that is not available now,
+	// such as a disabled network service.
+	return errors.Join(append(errs, m.save(backup))...)
 }
 
 // run executes a command; tests replace it.

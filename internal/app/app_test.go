@@ -145,7 +145,7 @@ func TestSystemProxyLifecycle(t *testing.T) {
 	if code, body := fetch(t, fs.get()); code != 200 || !strings.Contains(body, `"example.com":true`) {
 		t.Errorf("PAC: %d %s", code, body)
 	}
-	if code, _ := fetch(t, a.pacPrefix()+"wrong/x.pac"); code != 404 {
+	if code, _ := fetch(t, "http://"+a.proxyLn.Addr().String()+"/pac/"+"wrong/x.pac"); code != 404 {
 		t.Errorf("PAC without the token: %d", code)
 	}
 

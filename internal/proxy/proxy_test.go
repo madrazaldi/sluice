@@ -216,6 +216,25 @@ func TestRuleChangeClosesStreams(t *testing.T) {
 	}
 }
 
+// Identifying the app takes a while. Rules that change meanwhile must apply.
+func TestRuleChangeDuringLookup(t *testing.T) {
+	for _, scheme := range []string{"http", "socks5h"} {
+		f := setup(t, rules.Include, rules.List{Apps: []string{"listedapp"}})
+		f.s.Lookup = func(_, _ uint16) rules.App {
+			set, _ := rules.Compile(rules.Include, rules.List{Sites: []string{"other.com"}, Apps: []string{"listedapp"}})
+			f.s.SetRules(set)
+			return rules.App{Paths: []string{f.app}}
+		}
+		code, _ := f.get(t, scheme, "", "http://other.com/")
+		if scheme == "http" && (code != 200 || len(f.bypass.take()) != 0 || len(f.system.take()) != 1) {
+			t.Errorf("%s: a request went around the exit node after the rules changed (status %d)", scheme, code)
+		}
+		if scheme == "socks5h" && code != 0 {
+			t.Errorf("%s: a stream on the old path was used (status %d)", scheme, code)
+		}
+	}
+}
+
 func TestRejectsPlainRequests(t *testing.T) {
 	f := setup(t, rules.Include, rules.List{})
 	resp, err := http.Get("http://" + f.addr + "/")

@@ -35,11 +35,14 @@ func (f *fake) restore(t string, s settings) error {
 	return nil
 }
 
-const prefix = "http://127.0.0.1:1/pac/"
+const (
+	marker = "/pac/secret/"
+	prefix = "http://127.0.0.1:1" + marker
+)
 
 func newFake(t *testing.T) (*Manager, *fake) {
 	f := &fake{s: map[string]settings{"a": {"url": ""}, "b": {"url": "http://corp/pac"}}}
-	return &Manager{prefix: prefix, path: filepath.Join(t.TempDir(), "backup"), b: f}, f
+	return &Manager{marker: marker, path: filepath.Join(t.TempDir(), "backup"), b: f}, f
 }
 
 func TestEngageRestore(t *testing.T) {
@@ -53,7 +56,7 @@ func TestEngageRestore(t *testing.T) {
 		}
 	}
 	// A new process, after a crash.
-	m = &Manager{prefix: prefix, path: m.path, b: f}
+	m = &Manager{marker: marker, path: m.path, b: f}
 	if err := m.Restore(); err != nil {
 		t.Fatal(err)
 	}
@@ -90,13 +93,79 @@ func TestPartialFailure(t *testing.T) {
 	}
 }
 
+// The port is part of the URL and may change after a crash.
+func TestRecognizesOtherPort(t *testing.T) {
+	m, f := newFake(t)
+	m.Engage(prefix + "1")
+	m = &Manager{marker: marker, path: m.path, b: f}
+	if err := m.Engage("http://127.0.0.1:2" + marker + "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(); err != nil || f.s["b"]["url"] != "http://corp/pac" {
+		t.Errorf("not restored: %v, %v", f.s, err)
+	}
+}
+
+func TestKeepsBackupOfMissingTarget(t *testing.T) {
+	m, f := newFake(t)
+	m.Engage(prefix + "1")
+	hidden := f.s["b"]
+	delete(f.s, "b")
+	if err := m.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	f.s["b"] = hidden
+	if err := m.Restore(); err != nil || f.s["b"]["url"] != "http://corp/pac" {
+		t.Errorf("not restored once available: %v, %v", f.s, err)
+	}
+	if _, err := os.Stat(m.path); !os.IsNotExist(err) {
+		t.Error("backup not removed")
+	}
+}
+
+// halfway fails after the first of two steps, like macOS when it has set, and
+// thereby enabled, a URL that should be inactive.
+type halfway struct {
+	*fake
+	broken bool
+}
+
+func (h *halfway) restore(t string, s settings) error {
+	if h.broken && s["saved"] != "" {
+		h.s[t] = settings{"url": s["saved"], "saved": s["saved"], "enabled": "Yes"}
+		return errors.New("interrupted")
+	}
+	return h.fake.restore(t, s)
+}
+
+func TestInterruptedRestore(t *testing.T) {
+	original := settings{"url": "", "saved": "http://corp/pac", "enabled": "No"}
+	for name, between := range map[string]func(*Manager){
+		"retry":        func(*Manager) {},
+		"engage again": func(m *Manager) { m.Engage(prefix + "2") },
+	} {
+		h := &halfway{&fake{s: map[string]settings{"a": maps.Clone(original)}}, true}
+		m := &Manager{marker: marker, path: filepath.Join(t.TempDir(), "backup"), b: h}
+		m.Engage(prefix + "1")
+		if m.Restore() == nil {
+			t.Fatalf("%s: want an error", name)
+		}
+		h.broken = false
+		m = &Manager{marker: marker, path: m.path, b: h}
+		between(m)
+		if err := m.Restore(); err != nil || h.s["a"]["enabled"] != "No" || h.s["a"]["url"] != "" {
+			t.Errorf("%s: got %v, %v; want %v", name, h.s["a"], err, original)
+		}
+	}
+}
+
 // TestLive changes the real settings of the current session and puts them back.
 // Run it only in a throwaway environment.
 func TestLive(t *testing.T) {
 	if os.Getenv("SLUICE_TEST_LIVE_SYSPROXY") == "" {
 		t.Skip("set SLUICE_TEST_LIVE_SYSPROXY=1 to run")
 	}
-	m := New(filepath.Join(t.TempDir(), "backup"), prefix)
+	m := New(filepath.Join(t.TempDir(), "backup"), marker)
 	targets, err := m.b.targets()
 	if err != nil || len(targets) == 0 {
 		t.Fatalf("targets: %v, %v", targets, err)

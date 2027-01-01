@@ -121,7 +121,7 @@ func (a *App) init(w watcher, d bypasser, sys systemProxy) (err error) {
 		return fmt.Errorf("%w (change proxy_port in %s)", err, a.store.Path("config.json"))
 	}
 	if sys == nil {
-		sys = sysproxy.New(a.store.Path("system-proxy-backup.json"), a.pacPrefix())
+		sys = sysproxy.New(a.store.Path("system-proxy-backup.json"), a.pacDir())
 	}
 	a.sys = sys
 	sock := a.store.Path(ipc.SocketName)
@@ -237,6 +237,8 @@ func (a *App) reconcile() {
 	if cfg.Enabled && ts.Phase == tailnet.Active {
 		if err := a.bypass.Check(); err != nil {
 			problem = err.Error()
+		} else {
+			problem = ts.Error
 		}
 	}
 	a.publish(cfg, ts, sp, problem)
@@ -374,22 +376,21 @@ func (a *App) handler() http.Handler {
 // directPAC is served while there is nothing to split.
 var directPAC = []byte("function FindProxyForURL() { return \"DIRECT\"; }\n")
 
-func (a *App) pacPrefix() string {
-	return fmt.Sprintf("http://%s/pac/", a.proxyLn.Addr())
-}
+// pacDir contains a secret, because any website can make a browser request the
+// PAC file. It also identifies the URL as ours.
+func (a *App) pacDir() string { return "/pac/" + a.store.Token("pac") + "/" }
 
-// pacURL changes with the content, because browsers cache PAC files by URL. It
-// contains a secret, because any website can make a browser request it.
+// pacURL changes with the content, because browsers cache PAC files by URL.
 func (a *App) pacURL() string {
 	a.mu.Lock()
 	sum := sha256.Sum256(a.pac)
 	a.mu.Unlock()
-	return fmt.Sprintf("%s%s/%x.pac", a.pacPrefix(), a.store.Token("pac"), sum[:4])
+	return fmt.Sprintf("http://%s%s%x.pac", a.proxyLn.Addr(), a.pacDir(), sum[:4])
 }
 
 func (a *App) servePAC(w http.ResponseWriter, r *http.Request) {
 	dir, _ := filepath.Split(r.URL.Path)
-	if r.Host != a.proxyLn.Addr().String() || dir != "/pac/"+a.store.Token("pac")+"/" {
+	if r.Host != a.proxyLn.Addr().String() || dir != a.pacDir() {
 		http.Error(w, "This is sluice's proxy port, not a website.", http.StatusNotFound)
 		return
 	}

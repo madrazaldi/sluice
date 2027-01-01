@@ -109,7 +109,7 @@ var errTied = errors.New("tied to the interface")
 // tied returns a Dialer on a fake interface. Its connections fail with errTied,
 // which tells them apart from the system's, except those to the DNS server.
 func tied(dns netip.AddrPort) *Dialer {
-	d := New(func(h string) bool { return h == "corp.example" }, nil, nil)
+	d := New(func(h string) (bool, error) { return h == "corp.example", nil }, nil, nil)
 	d.find = func() (link, error) { return link{name: "fake0", index: 1, dns: []netip.AddrPort{dns}}, nil }
 	d.bind = func(_ link, nd *net.Dialer) {
 		nd.Control = func(_, address string, _ syscall.RawConn) error {
@@ -151,6 +151,13 @@ func TestDial(t *testing.T) {
 	if _, err := d.Dial(ctx, "tcp", "corp.example:443"); errors.Is(err, errTied) || queries.Load() != n {
 		t.Errorf("asked the wrong DNS server for an internal name: %v", err)
 	}
+	unknown := errors.New("unknown")
+	known := d.InternalName
+	d.InternalName = func(string) (bool, error) { return false, unknown }
+	if _, err := d.Dial(ctx, "tcp", "maybe.corp.example:443"); !errors.Is(err, unknown) || queries.Load() != n {
+		t.Errorf("went on without knowing the internal names: %v", err)
+	}
+	d.InternalName = known
 	d.InternalAddr = func(ip netip.Addr) bool { return ip.String() == "127.0.0.2" }
 	if _, err := d.Dial(ctx, "tcp", "127.0.0.2:1"); errors.Is(err, errTied) {
 		t.Error("tailnet subnet was not left to the system")

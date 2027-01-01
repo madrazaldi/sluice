@@ -1,6 +1,11 @@
 package tailnet
 
 import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 
@@ -64,11 +69,62 @@ func TestInternal(t *testing.T) {
 		}
 	}
 	for name, want := range map[string]bool{"corp.example": true, "a.corp.example": true, "notcorp.example": false, "example.com": false} {
-		if got := w.InternalName(name); got != want {
-			t.Errorf("InternalName(%s) = %v", name, got)
+		if got, err := w.InternalName(name); got != want || err != nil {
+			t.Errorf("InternalName(%s) = %v, %v", name, got, err)
 		}
 	}
 	if got := subnets(sample(), &ipn.Prefs{}); got != nil {
 		t.Errorf("subnets that are not accepted: %v", got)
+	}
+}
+
+// Split DNS names must not be forgotten, or carried over to another tailnet,
+// when reading them fails.
+func TestDNSConfigFailure(t *testing.T) {
+	st := sample()
+	st.Self = &ipnstate.PeerStatus{ID: "self"}
+	st.CurrentTailnet = &ipnstate.TailnetStatus{Name: "one"}
+	code := http.StatusOK
+	mux := http.NewServeMux()
+	reply := func(v any) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(v) }
+	}
+	mux.HandleFunc("/localapi/v0/status", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(st) })
+	mux.HandleFunc("/localapi/v0/prefs", reply(&ipn.Prefs{ExitNodeID: "exit", CorpDNS: true}))
+	mux.HandleFunc("/localapi/v0/dns-config", func(w http.ResponseWriter, r *http.Request) {
+		if code != http.StatusOK {
+			http.Error(w, "failed", code)
+			return
+		}
+		json.NewEncoder(w).Encode(&tailcfg.DNSConfig{Routes: map[string][]*dnstype.Resolver{"corp.example": nil}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	w := New(func() {})
+	w.client.OmitAuth = true
+	w.client.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+	for _, c := range []struct {
+		name, tailnet         string
+		code                  int
+		ok, internal, unknown bool
+	}{
+		{"unknown at first", "one", 503, false, false, true},
+		{"read", "one", 200, true, true, false},
+		{"kept", "one", 503, false, true, false},
+		{"other tailnet", "two", 503, false, false, true},
+		{"read again", "two", 200, true, true, false},
+		{"older client", "two", 404, true, false, false},
+	} {
+		st.CurrentTailnet.Name, code = c.tailnet, c.code
+		ok := w.update(t.Context())
+		internal, err := w.InternalName("a.corp.example")
+		if ok != c.ok || internal != c.internal || (err != nil) != c.unknown || (w.Status().Error != "") != c.unknown {
+			t.Errorf("%s: update %v, internal %v, %v; status %+v", c.name, ok, internal, err, w.Status())
+		}
+		if p := w.Status().Phase; p != Active {
+			t.Errorf("%s: phase %s", c.name, p)
+		}
 	}
 }

@@ -43,7 +43,7 @@ func (l link) equal(m link) bool {
 type Dialer struct {
 	// InternalName and InternalAddr identify what is only reachable through the
 	// tailnet. It is left to the system, like local addresses.
-	InternalName func(host string) bool
+	InternalName func(host string) (bool, error)
 	InternalAddr func(netip.Addr) bool
 	// OnChange is called after the computer moved to another network.
 	OnChange func()
@@ -59,7 +59,7 @@ type Dialer struct {
 }
 
 // New returns a Dialer.
-func New(internalName func(string) bool, internalAddr func(netip.Addr) bool, onChange func()) *Dialer {
+func New(internalName func(string) (bool, error), internalAddr func(netip.Addr) bool, onChange func()) *Dialer {
 	d := &Dialer{InternalName: internalName, InternalAddr: internalAddr, OnChange: onChange, find: findLink, bind: bindTo}
 	d.res.dial = d.dialBound
 	return d
@@ -136,12 +136,20 @@ func (d *Dialer) Dial(ctx context.Context, network, address string) (net.Conn, e
 	if err != nil {
 		return nil, err
 	}
+	internalName := func(host string) (bool, error) {
+		if d.InternalName == nil {
+			return false, nil
+		}
+		return d.InternalName(host)
+	}
 	var system net.Dialer
 	host = rules.CanonicalHost(host)
 	var ips []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip.Unmap()}
-	} else if d.InternalName != nil && d.InternalName(host) {
+	} else if internal, err := internalName(host); err != nil {
+		return nil, err
+	} else if internal {
 		return system.DialContext(ctx, network, address)
 	} else if ips, err = d.lookup(ctx, host); err != nil {
 		return nil, err

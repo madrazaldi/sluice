@@ -74,6 +74,7 @@ func TestRender(t *testing.T) {
 		"offers":      {s: offers, w: 480},
 		"missing":     {s: missing, dark: true},
 		"problem":     {s: problem},
+		"switching":   {s: sample(), mod: func(v *view) { v.switching, v.mode = true, rules.Exclude }},
 		"error": {s: sample(), mod: func(v *view) {
 			v.site, v.siteErr = "not a domain", `"not a domain" is not a valid domain`
 		}},

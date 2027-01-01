@@ -180,10 +180,11 @@ func lookup(client, server netip.AddrPort) (app rules.App) {
 // of the unit, for processes matching an app rule.
 const Cgroup = "sluice.listed"
 
-// Identify returns the program that a process runs, which must be readable. exe
-// is the path of its executable.
+// Identify returns the program that a process runs. exe is the path of its
+// executable. It reads nothing that the process controls, so that root can use
+// it: Flatpak apps are recognized by their unit alone.
 func Identify(pid int, exe string) rules.App {
-	return identify("/proc/"+strconv.Itoa(pid), strings.TrimSuffix(exe, " (deleted)"))
+	return byPath("/proc/"+strconv.Itoa(pid), strings.TrimSuffix(exe, " (deleted)"))
 }
 
 // runtimes are programs that run many different apps.
@@ -192,21 +193,21 @@ var runtimes = regexp.MustCompile(`^(electron\d*|java|node|nodejs|python[\d.]*|g
 // identify adds the app that a process belongs to, as far as the desktop or the
 // package format tells.
 func identify(proc, exe string) rules.App {
-	a := rules.App{Paths: []string{exe}}
-	add := func(name string) {
-		a.Paths = append(a.Paths, name)
-		a.Name = name
-	}
 	if b, err := os.ReadFile(proc + "/root/.flatpak-info"); err == nil {
 		if id := flatpakID(string(b)); id != "" {
-			add(id)
-			return a
+			return rules.App{Paths: []string{exe, id}, Name: id}
 		}
 	}
+	return byPath(proc, exe)
+}
+
+func byPath(proc, exe string) rules.App {
+	a := rules.App{Paths: []string{exe}}
 	switch {
 	case strings.HasPrefix(exe, "/snap/"): // the path contains the revision
 		name, _, _ := strings.Cut(exe[len("/snap/"):], "/")
-		add("/snap/bin/" + name)
+		a.Name = "/snap/bin/" + name
+		a.Paths = append(a.Paths, a.Name)
 		return a
 	case strings.HasPrefix(exe, "/tmp/.mount_"): // an AppImage; changes on every launch
 		a.Name = path.Base(exe)

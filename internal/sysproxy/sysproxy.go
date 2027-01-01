@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,6 +31,9 @@ const (
 	savedURL = "saved"
 	// restoring is set in a backup once its restoration has begun.
 	restoring = "restoring"
+	// engaging is set in a backup before our URL is written. It stays, because
+	// it only matters while the URL is stored but not active.
+	engaging = "engaging"
 )
 
 // backend reads and writes one kind of proxy settings. A target is a place that
@@ -58,13 +63,13 @@ func New(path, marker string) *Manager {
 
 func (m *Manager) owns(s settings) bool { return strings.Contains(s["url"], m.marker) }
 
-// interrupted reports whether cur is what a restoration of backup leaves behind
-// if it fails halfway, rather than a change made by someone else.
+// interrupted reports whether cur is what Engage, or a restoration of backup,
+// leaves behind if it fails halfway, rather than a change made by someone else.
 func (m *Manager) interrupted(cur, backup settings) bool {
-	if backup[restoring] == "" {
+	if backup[restoring] == "" && backup[engaging] == "" {
 		return false
 	}
-	if backup[savedURL] != "" && cur["url"] == backup[savedURL] {
+	if backup[restoring] != "" && backup[savedURL] != "" && cur["url"] == backup[savedURL] {
 		return true // active, but not switched off again
 	}
 	// Everything is back, except that our URL is still stored somewhere.
@@ -154,6 +159,7 @@ func (m *Manager) Engage(url string) ([]Target, error) {
 			} else {
 				backup[t] = cur
 			}
+			backup[t][engaging] = "yes"
 			if err := m.save(backup); err != nil {
 				return nil, err
 			}
@@ -212,6 +218,15 @@ func (m *Manager) Restore() error {
 	// What is left failed, or belongs to a target that is not available now,
 	// such as a disabled network service.
 	return errors.Join(append(errs, m.save(backup))...)
+}
+
+// Left returns the targets that still wait for Restore, because they were not
+// available.
+func (m *Manager) Left() ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, err := m.load()
+	return slices.Sorted(maps.Keys(b)), err
 }
 
 // Supported returns the names of the settings that can be changed here.

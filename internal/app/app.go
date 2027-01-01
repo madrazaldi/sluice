@@ -80,6 +80,7 @@ type App struct {
 	proxy  *proxy.Server
 	sys    systemProxy
 	helper rootHelper
+	helped bool // the helper was in use; only reconcile uses this
 	quit   context.CancelFunc
 
 	proxyLn net.Listener
@@ -139,14 +140,19 @@ const backupName = "system-proxy-backup.json"
 func pacDir(s *config.Store) string { return "/pac/" + s.Token("pac") + "/" }
 
 // Restore puts back the system proxy settings that a crashed process using dir
-// left behind.
-func Restore(dir string) error {
+// left behind. It returns the names of those that are out of reach now, like a
+// network service that is disabled; their backup is kept.
+func Restore(dir string) (left []string, err error) {
 	store, lock, err := claim(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lock.Close()
-	return sysproxy.New(store.Path(backupName), pacDir(store)).Restore()
+	m := sysproxy.New(store.Path(backupName), pacDir(store))
+	if err := m.Restore(); err != nil {
+		return nil, err
+	}
+	return m.Left()
 }
 
 // claim opens dir for this process alone.
@@ -167,10 +173,10 @@ func claim(dir string) (*config.Store, *os.File, error) {
 }
 
 func (a *App) init(w watcher, d bypasser, sys systemProxy, h rootHelper) (err error) {
+	a.sync = make(chan struct{}, 1)
 	a.tail, a.bypass, a.helper = w, d, h
 	a.joinNetwork()
 	cfg := a.store.Get()
-	a.sync = make(chan struct{}, 1)
 	a.changed = make(chan struct{})
 	a.pac = directPAC
 	a.proxy = &proxy.Server{
@@ -310,6 +316,8 @@ type plan struct {
 	set    *rules.Set // nil if there is nothing to split
 	engage bool       // the system proxy
 	policy *helper.Policy
+	// unhelpful is why the helper cannot be used.
+	unhelpful error
 	// describe puts all of this into the published state, unless a newer plan
 	// is there already. Pass it to update.
 	describe func(*ipc.State)
@@ -341,14 +349,12 @@ func (a *App) apply() plan {
 	if p.cfg.Enabled && p.ts.Phase == tailnet.Active && paused == nil && !untrusted {
 		list := *p.cfg.List(p.cfg.Mode)
 		if p.cfg.UseHelper && a.helper.Available() {
-			p.policy = helper.NewPolicy(p.cfg.Mode, list, a.tail.Routes())
+			p.policy, p.unhelpful = helper.NewPolicy(p.cfg.Mode, list, a.tail.Routes())
 		}
 		var err error
 		if p.set, err = rules.CompileWith(p.cfg.Mode, list, rules.Options{
 			Local: a.tail.Names(),
-			// The helper only knows apps and addresses. Connections to sites that
-			// are excepted must not leave it to the helper.
-			All: inspect || (p.policy != nil && hasExceptions(list)),
+			All:   inspect,
 		}); err != nil {
 			log.Panicf("config was validated: %v", err)
 		}
@@ -387,14 +393,6 @@ func (a *App) apply() plan {
 	return p
 }
 
-// hasExceptions reports whether a list excepts sites by name.
-func hasExceptions(l rules.List) bool {
-	return slices.ContainsFunc(l, func(r rules.Rule) bool {
-		_, isNet := rules.Network(r.Site)
-		return r.Except && !r.Off && r.Site != "" && !(isNet && r.App == "")
-	})
-}
-
 // reconcile brings the system proxy settings, the helper and the published
 // state in line with the config and Tailscale. Only Run calls it.
 func (a *App) reconcile() {
@@ -416,15 +414,19 @@ func (a *App) reconcile() {
 		log.Printf("system proxy: %v", err)
 	}
 	h := ipc.Helper{Supported: helper.Supported, Running: a.helper.Available()}
-	if p.policy != nil {
-		if hasExceptions(*p.cfg.List(p.cfg.Mode)) && !sp.Active {
-			a.helper.Set(nil)
-			h.Error = "exceptions for sites only work while sluice manages the system proxy settings"
-		} else if err := a.helper.Set(p.policy); err != nil {
+	if p.unhelpful != nil {
+		h.Error = p.unhelpful.Error()
+	} else if p.policy != nil {
+		if err := a.helper.Set(p.policy); err != nil {
 			h.Error = err.Error()
 			log.Printf("helper: %v", err)
 		} else {
 			h.Active = true
+			if !a.helped {
+				// The helper exempts only what sluice opens from now on.
+				a.helped = true
+				a.proxy.CloseAll(false)
+			}
 		}
 	}
 	problem := ""

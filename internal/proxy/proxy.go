@@ -109,11 +109,13 @@ func (s *Server) track(x *session) (done func()) {
 	}
 	s.conns[x] = struct{}{}
 	s.mu.Unlock()
-	return func() {
-		s.mu.Lock()
-		delete(s.conns, x)
-		s.mu.Unlock()
-	}
+	return func() { s.untrack(x) }
+}
+
+func (s *Server) untrack(x *session) {
+	s.mu.Lock()
+	delete(s.conns, x)
+	s.mu.Unlock()
 }
 
 func (s *Server) decide(host string, app func() rules.App, forced bool) rules.Decision {

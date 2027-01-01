@@ -120,6 +120,9 @@ func TestKeepsBackupOfMissingTarget(t *testing.T) {
 	if err := m.Restore(); err != nil {
 		t.Fatal(err)
 	}
+	if left, err := m.Left(); err != nil || len(left) != 1 || left[0] != "b" {
+		t.Errorf("left: %v, %v", left, err)
+	}
 	f.s["b"] = hidden
 	if err := m.Restore(); err != nil || f.s["b"]["url"] != "http://corp/pac" {
 		t.Errorf("not restored once available: %v, %v", f.s, err)
@@ -161,6 +164,43 @@ func TestInterruptedRestore(t *testing.T) {
 		between(m)
 		if err := m.Restore(); err != nil || h.s["a"]["enabled"] != "No" || h.s["a"]["url"] != "" {
 			t.Errorf("%s: got %v, %v; want %v", name, h.s["a"], err, original)
+		}
+	}
+}
+
+// stored fails after the first of two steps, like GNOME and KDE when our URL is
+// stored, but not active yet.
+type stored struct {
+	*fake
+	broken bool
+}
+
+func (h *stored) apply(t, url string) error {
+	if h.broken {
+		h.s[t]["script"] = url
+		return errors.New("interrupted")
+	}
+	h.s[t] = settings{"url": url, "script": url, "type": "2"}
+	return nil
+}
+
+func TestInterruptedEngage(t *testing.T) {
+	original := settings{"url": "", "script": "http://corp/pac", "type": "0"}
+	for name, between := range map[string]func(*Manager){
+		"restore": func(*Manager) {},
+		"retry":   func(m *Manager) { m.Engage(prefix + "2") },
+	} {
+		for _, fixed := range []bool{false, true} {
+			h := &stored{&fake{s: map[string]settings{"a": maps.Clone(original)}}, true}
+			m := &Manager{marker: marker, path: filepath.Join(t.TempDir(), "backup"), b: h}
+			if _, err := m.Engage(prefix + "1"); err == nil {
+				t.Fatal("want an error")
+			}
+			h.broken = !fixed
+			between(m)
+			if err := m.Restore(); err != nil || h.s["a"]["script"] != "http://corp/pac" || h.s["a"]["type"] != "0" {
+				t.Errorf("%s (fixed: %v): got %v, %v; want %v", name, fixed, h.s["a"], err, original)
+			}
 		}
 	}
 }

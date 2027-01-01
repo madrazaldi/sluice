@@ -241,7 +241,7 @@ func (r *resolver) exchange(ctx context.Context, network string, msg []byte, ser
 }
 
 // Exchange answers a DNS query of a program started with "sluice run" the way
-// bypassed names are looked up.
+// bypassed names are looked up, including the fallback.
 func (d *Dialer) Exchange(ctx context.Context, network string, query []byte) ([]byte, error) {
 	l, err := d.link()
 	if err != nil {
@@ -256,8 +256,19 @@ func (d *Dialer) Exchange(ctx context.Context, network string, query []byte) ([]
 		m.Response, m.RecursionAvailable, m.Additionals = true, true, nil
 		return m.Pack()
 	}
-	b, _, err := d.res.exchange(ctx, network, query, d.dnsServers(l))
-	return b, err
+	b, resp, err := d.res.exchange(ctx, network, query, d.dnsServers(l))
+	if err == nil && (resp.RCode == dnsmessage.RCodeSuccess || resp.RCode == dnsmessage.RCodeNameError) {
+		d.setFellBack(false)
+		return b, nil
+	}
+	d.mu.Lock()
+	strict := d.strict
+	d.mu.Unlock()
+	if strict || ctx.Err() != nil {
+		return b, err
+	}
+	d.setFellBack(true)
+	return d.system(ctx, network, query)
 }
 
 // SystemExchange passes a DNS query on to the servers that the system uses, in

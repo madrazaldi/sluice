@@ -41,7 +41,9 @@ func (s *Server) Connect(ctx context.Context, r Request) (net.Conn, error) {
 		return nil, err
 	}
 	c := &tracked{Conn: up, rec: rec}
-	c.untrack = s.track(&session{host: r.Host, app: app, forced: r.Forced, bypass: d.Bypass, close: func() { c.Close() }})
+	x := &session{host: r.Host, app: app, forced: r.Forced, bypass: d.Bypass, close: func() { c.Close() }}
+	c.untrack = func() { s.untrack(x) }
+	s.track(x)
 	if s.decide(r.Host, app, r.Forced).Bypass != d.Bypass { // changed meanwhile
 		c.Close()
 		return nil, net.ErrClosed

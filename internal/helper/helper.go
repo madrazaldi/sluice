@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -36,12 +37,12 @@ type Policy struct {
 }
 
 // NewPolicy returns what the helper should do for the rules in list, or nil if
-// it would be of no use.
+// it would be of no use. The error says why it cannot do what the list says.
 //
-// Without the proxy nobody knows the name of a site. In Include mode the helper
-// therefore only acts if no names are listed: otherwise a program that ignores
-// the proxy could reach a listed site around the exit node.
-func NewPolicy(mode rules.Mode, list rules.List, internal []netip.Prefix) *Policy {
+// The helper sees neither names nor, for a moment after a program has started,
+// which one it is. It must not send anything around the exit node that the rules
+// keep on it, so it leaves lists alone in which that could happen.
+func NewPolicy(mode rules.Mode, list rules.List, internal []netip.Prefix) (*Policy, error) {
 	p := &Policy{Mode: mode, Rules: rules.List{}, Internal: internal}
 	listed := false
 	for _, r := range list {
@@ -49,18 +50,27 @@ func NewPolicy(mode rules.Mode, list rules.List, internal []netip.Prefix) *Polic
 			continue
 		}
 		_, isNet := rules.Network(r.Site)
-		switch {
-		case r.Site == "" || (isNet && r.App == ""):
+		whole := r.Site == "" || (isNet && r.App == "")
+		if mode == rules.Include && !r.Except {
+			if r.App != "" {
+				return nil, errors.New("it cannot help in Include mode while apps are listed")
+			}
+			if !whole {
+				return nil, errors.New("it cannot help in Include mode while sites are listed by name")
+			}
+		}
+		if mode == rules.Exclude && r.Except && !whole {
+			return nil, fmt.Errorf("it does not see the names of sites, so it cannot help while there are exceptions like %s", r)
+		}
+		if whole {
 			p.Rules = append(p.Rules, rules.Rule{Site: r.Site, App: r.App, Except: r.Except})
 			listed = listed || !r.Except
-		case mode == rules.Include && !r.Except:
-			return nil
 		}
 	}
 	if mode == rules.Exclude && !listed {
-		return nil
+		return nil, nil
 	}
-	return p
+	return p, nil
 }
 
 type reply struct {

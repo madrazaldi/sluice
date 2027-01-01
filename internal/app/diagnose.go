@@ -86,6 +86,9 @@ func (a *App) Test(ctx context.Context, target, app string, try bool) (ipc.Route
 	a.applyMu.Lock()
 	set := a.set
 	a.applyMu.Unlock()
+	a.mu.Lock()
+	engaged := a.state.SystemProxy.Active
+	a.mu.Unlock()
 	r := ipc.Route{Host: host}
 	r.Decision = a.proxy.Decide(host, func() rules.App {
 		if app == "" {
@@ -95,7 +98,7 @@ func (a *App) Test(ctx context.Context, target, app string, try bool) (ipc.Route
 		return program(app)
 	})
 	// Without rules in effect the PAC file says DIRECT to everything.
-	r.Proxied = set != nil && a.engaged() && set.Proxied(host)
+	r.Proxied = set != nil && engaged && set.Proxied(host)
 	r.DNS = "the system's"
 	dial := a.proxy.System
 	if r.Bypass {
@@ -122,13 +125,6 @@ func (a *App) Test(ctx context.Context, target, app string, try bool) (ipc.Route
 	defer c.Close()
 	r.Address = c.RemoteAddr().String()
 	return r, nil
-}
-
-// engaged reports whether programs are being sent to the PAC file with rules.
-func (a *App) engaged() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.pac) != len(directPAC)
 }
 
 // split takes apart what a user may enter as the target of a connection.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,8 @@ import (
 type fakeBackend struct {
 	mu   sync.Mutex
 	done []ipc.Command
+	// state, if set, makes commands succeed and settings change.
+	state *ipc.State
 }
 
 var errFake = errors.New("unused")
@@ -36,6 +39,13 @@ func (f *fakeBackend) Do(c ipc.Command) (ipc.State, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.done = append(f.done, c)
+	if f.state != nil {
+		f.state.Rev++
+		if c.Settings != nil {
+			f.state.Settings = *c.Settings
+		}
+		return *f.state, nil
+	}
 	return ipc.State{}, errFake
 }
 func (*fakeBackend) Apps(context.Context) (ipc.Apps, error)          { return ipc.Apps{}, errFake }
@@ -276,5 +286,63 @@ func TestInteraction(t *testing.T) {
 	u.click("inspect")
 	if c := u.command(); c.Op != ipc.OpInspect || !c.Enabled {
 		t.Errorf("inspecting: %+v", c)
+	}
+}
+
+func TestQuickChanges(t *testing.T) {
+	shirei.InitFontSubsystem()
+	shirei.ResetInputSession()
+	defer shirei.ResetInputSession()
+	s := sample()
+	ack := sample()
+	be := &fakeBackend{state: &ack}
+	u := &user{t: t, v: newView(be, func() bool { return false }), be: be}
+	u.v.set(s)
+	wait := func(n int) []ipc.Command {
+		t.Helper()
+		for range 200 {
+			u.frame(0, "")
+			be.mu.Lock()
+			done := slices.Clone(be.done)
+			be.mu.Unlock()
+			if len(done) >= n && !u.v.changing {
+				return done
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("no command")
+		return nil
+	}
+
+	// The second change must not undo the first.
+	on, hist := !s.TrustedOnly, !s.History
+	u.v.configure(func(c *config.Settings) { c.TrustedOnly = on })
+	u.v.configure(func(c *config.Settings) { c.History = hist })
+	wait(2)
+	if u.v.s.TrustedOnly != on || u.v.s.History != hist {
+		t.Errorf("after two changes: %+v", u.v.s.Settings)
+	}
+	u.v.set(s) // an old reply
+	if u.v.s.TrustedOnly != on {
+		t.Error("an old reply replaced a newer state")
+	}
+
+	// Removing a group removes, and brings back, all of it, whatever is shown.
+	u.click("nav-rules")
+	var group rules.List
+	for _, r := range s.Exclude {
+		if r.Group == "Spotify" {
+			group = append(group, r)
+		}
+	}
+	if len(group) < 2 {
+		t.Fatal("the sample needs a larger group")
+	}
+	u.v.search = group[0].String()
+	u.click("remove-group-spotify")
+	wait(3)
+	u.click("undo")
+	if done := wait(4); done[3].Op != ipc.OpAdd || len(done[3].Rules) != len(group) {
+		t.Errorf("undo: %+v", done[3])
 	}
 }

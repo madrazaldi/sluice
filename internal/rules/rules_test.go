@@ -354,8 +354,14 @@ func TestListFormats(t *testing.T) {
 	if err != nil || len(got) != 4 || !got[3].Except {
 		t.Errorf("ParseSites: %+v, %v", got, err)
 	}
-	if _, err := ParseSites("a.com nonsense"); err == nil {
-		t.Error("ParseSites accepted an invalid site")
+	for _, bad := range []string{"a.com nonsense", "a.com b.com @firefox"} {
+		if _, err := ParseSites(bad); err == nil {
+			t.Errorf("ParseSites accepted %q", bad)
+		}
+	}
+	got, err = ParseSites("a.com @firefox, b.com\n@/Applications/My App.app")
+	if err != nil || len(got) != 3 || got[0] != (Rule{Site: "a.com", App: "firefox"}) || got[2].App != "/Applications/My App.app" {
+		t.Errorf("ParseSites with apps: %+v, %v", got, err)
 	}
 	for _, x := range []string{"!a.com", "@firefox", "a.com @/usr/bin/x y", "!@firefox"} {
 		if r, err := ParseRule(x); err != nil || r.String() != x {

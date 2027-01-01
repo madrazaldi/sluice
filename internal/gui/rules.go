@@ -359,9 +359,12 @@ func (v *view) ruleTable() {
 				}
 			}
 			for _, g := range list.Groups() {
-				var members rules.List
+				var all, members rules.List // the search only hides rules
 				for _, r := range list {
-					if r.Group == g && match(r) {
+					if r.Group != g {
+						continue
+					}
+					if all = append(all, r); match(r) {
 						members = append(members, r)
 					}
 				}
@@ -371,7 +374,7 @@ func (v *view) ruleTable() {
 				if shown++; shown > 1 {
 					HDivider()
 				}
-				v.groupRow(g, members)
+				v.groupRow(g, all)
 				for _, r := range members {
 					row(r)
 				}

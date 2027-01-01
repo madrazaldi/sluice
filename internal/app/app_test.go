@@ -437,7 +437,7 @@ func (a *App) reconcileSoon(t *testing.T, fs *fakeSys) {
 
 func TestHelperOrder(t *testing.T) {
 	a, ft, fs, c, stop := start(t, func(c *config.Config) {
-		c.Exclude = rules.List{{App: "/usr/bin/foo"}, {Site: "bank.com", Except: true}}
+		c.Exclude = rules.List{{App: "/usr/bin/foo"}, {Site: "9.9.9.9", Except: true}}
 	})
 	fh := a.helper.(*fakeHelper)
 	fh.mu.Lock()
@@ -448,25 +448,21 @@ func TestHelperOrder(t *testing.T) {
 	ft.set(active)
 	a.kick()
 	eventually(t, "helper in use", func() bool { return fh.policy() != nil })
-	// Programs must be told to use the proxy for bank.com first.
 	if got := fs.take(); got != "engage helper-on" {
 		t.Errorf("starting: %s", got)
-	}
-	if r, _ := c.Test(t.Context(), "https://bank.com/x", "/usr/bin/foo", false); !r.Proxied || r.Bypass {
-		t.Errorf("exception: %+v", r)
 	}
 	c.Do(ipc.Command{Op: ipc.OpEnable})
 	eventually(t, "released", func() bool { return fs.get() == "" })
 	if got := fs.take(); got != "helper-off restore" {
 		t.Errorf("stopping: %s", got)
 	}
-	fs.mu.Lock()
-	fs.fail = true
-	fs.mu.Unlock()
 	c.Do(ipc.Command{Op: ipc.OpEnable, Enabled: true})
-	eventually(t, "failure", func() bool { s, _ := c.State(t.Context(), 0); return s.Helper.Error != "" })
+	eventually(t, "helper in use again", func() bool { return fh.policy() != nil })
+	// The helper cannot tell when foo connects to bank.com.
+	c.Do(ipc.Command{Op: ipc.OpAdd, Mode: rules.Exclude, Rules: rules.List{{Site: "bank.com", Except: true}}})
+	eventually(t, "reason", func() bool { s, _ := c.State(t.Context(), 0); return s.Helper.Error != "" && !s.Helper.Active })
 	if fh.policy() != nil {
-		t.Error("the helper is in use although exceptions cannot work")
+		t.Error("the helper is in use although it would break an exception")
 	}
 	stop()
 }
@@ -570,5 +566,36 @@ func TestSandboxFollowsRules(t *testing.T) {
 	e := a.proxy.History.Entries()
 	if len(e) != 1 || e[0].Host != "site.com" || !e[0].Bypass || e[0].Error == "" {
 		t.Errorf("history: %+v", e)
+	}
+}
+
+// Sites share addresses. What may be meant for the exit node must use it.
+func TestSandboxSharedAddress(t *testing.T) {
+	for _, mode := range []rules.Mode{rules.Exclude, rules.Include} {
+		a, ft, _, _, stop := start(t, func(c *config.Config) {
+			c.Mode = mode
+			*c.List(mode) = rules.List{{Site: "listed.example"}}
+		})
+		ft.set(active)
+		a.apply()
+		around, through := "listed.example", "other.example"
+		if mode == rules.Include {
+			around, through = through, around
+		}
+		ip := netip.MustParseAddr("203.0.113.9")
+		for _, order := range [][]string{{around, through}, {through, around}} {
+			s := &session{app: a, who: rules.App{Paths: []string{"/bin/x"}}, follow: true, names: map[netip.Addr][]string{}}
+			s.learn(around, []netip.Addr{ip})
+			if !s.bypasses(s.host(ip)) {
+				t.Errorf("%s: %s does not go around", mode, around)
+			}
+			for _, n := range order {
+				s.learn(n, []netip.Addr{ip})
+			}
+			if got := s.host(ip); got != through {
+				t.Errorf("%s %v: treated as %s", mode, order, got)
+			}
+		}
+		stop()
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 
 	"github.com/madrazaldi/sluice/internal/bypass"
@@ -20,22 +21,33 @@ type session struct {
 	who    rules.App
 	follow bool
 
-	mu    sync.Mutex
-	names map[netip.Addr]string
+	mu sync.Mutex
+	// names has all names that had each address, the latest one last. They are
+	// kept, because programs may use an address longer than DNS says.
+	names map[netip.Addr][]string
 }
 
 func (a *App) sandboxNetwork(p sandbox.Program) sandbox.Network {
-	s := &session{app: a, who: rules.App{Paths: []string{p.Path}}, follow: p.FollowRules, names: map[netip.Addr]string{}}
+	s := &session{app: a, who: rules.App{Paths: []string{p.Path}}, follow: p.FollowRules, names: map[netip.Addr][]string{}}
 	return sandbox.Network{Dial: s.dial, Ping: s.ping}
 }
 
+// host returns the name that the rules are applied to for an address. Sites
+// often share addresses. If one of the names belongs on the exit node, that one
+// counts, because nothing tells which of them the program wants.
 func (s *session) host(ip netip.Addr) string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if n := s.names[ip.Unmap()]; n != "" {
-		return n
+	names := s.names[ip.Unmap()]
+	s.mu.Unlock()
+	if len(names) == 0 {
+		return ip.Unmap().String()
 	}
-	return ip.Unmap().String()
+	for _, n := range names {
+		if !s.bypasses(n) {
+			return n
+		}
+	}
+	return names[len(names)-1]
 }
 
 // bypasses reports whether traffic for host goes around the exit node.
@@ -53,16 +65,20 @@ func (s *session) exchange(ctx context.Context, network string, query []byte) ([
 		return nil, err
 	}
 	if name, ips := bypass.Addresses(b); name != "" {
-		s.mu.Lock()
-		if len(s.names) > 10_000 {
-			clear(s.names)
-		}
-		for _, ip := range ips {
-			s.names[ip.Unmap()] = rules.CanonicalHost(name)
-		}
-		s.mu.Unlock()
+		s.learn(rules.CanonicalHost(name), ips)
 	}
 	return b, nil
+}
+
+func (s *session) learn(name string, ips []netip.Addr) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		// A new slice, because host reads the old one without the lock.
+		names := slices.DeleteFunc(slices.Clone(s.names[ip]), func(n string) bool { return n == name })
+		s.names[ip] = append(names, name)
+	}
 }
 
 var errLocal = errors.New("this computer is not reachable from here")

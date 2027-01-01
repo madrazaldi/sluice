@@ -63,10 +63,19 @@ type view struct {
 
 	enabled bool // bound to the switch
 
+	// Settings are sent as a whole, so each change waits for the previous one.
+	changes  []settingsChange
+	changing bool
+
 	overviewPage
 	rulesPage
 	activityPage
 	settingsPage
+}
+
+type settingsChange struct {
+	apply func(*config.Settings)
+	done  func(err string)
 }
 
 // Run shows the window until the user closes it.
@@ -105,7 +114,7 @@ func (v *view) watch() {
 		cancel()
 		if err != nil {
 			rev = 0
-			shirei.Post(func() { v.lost = err.Error() })
+			shirei.Post(func() { v.lost, v.s.Rev = err.Error(), 0 }) // it may be another process next
 			time.Sleep(time.Second)
 			continue
 		}
@@ -126,10 +135,12 @@ func (v *view) set(s ipc.State) {
 		v.loaded = true
 		v.loadSettings(&s)
 	}
-	v.s = s
-	v.enabled = s.Enabled
+	if s.Rev >= v.s.Rev { // otherwise a late reply
+		v.s = s
+	}
+	v.enabled = v.s.Enabled
 	if !v.switching {
-		v.mode = s.Mode
+		v.mode = v.s.Mode
 	}
 }
 
@@ -155,10 +166,28 @@ func (v *view) setErr(s string) { v.err = s }
 func (v *view) run(c ipc.Command) { v.do(c, v.setErr) }
 
 // configure changes the settings.
-func (v *view) configure(change func(*config.Settings)) {
+func (v *view) configure(change func(*config.Settings)) { v.configureThen(change, v.setErr) }
+
+// configureThen is configure with its own handling of the error text, or "".
+func (v *view) configureThen(change func(*config.Settings), done func(err string)) {
+	v.changes = append(v.changes, settingsChange{change, done})
+	if !v.changing {
+		v.nextChange()
+	}
+}
+
+func (v *view) nextChange() {
+	if v.changing = len(v.changes) > 0; !v.changing {
+		return
+	}
+	c := v.changes[0]
+	v.changes = v.changes[1:]
 	cfg := v.s.Config.Clone()
-	change(&cfg.Settings)
-	v.run(ipc.Command{Op: ipc.OpConfigure, Settings: &cfg.Settings})
+	c.apply(&cfg.Settings)
+	v.do(ipc.Command{Op: ipc.OpConfigure, Settings: &cfg.Settings}, func(err string) {
+		c.done(err)
+		v.nextChange()
+	})
 }
 
 func (v *view) frame() {

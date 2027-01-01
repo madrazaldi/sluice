@@ -252,9 +252,7 @@ func (v *view) proxySection() {
 						v.portErr = "not a number"
 						return
 					}
-					cfg := v.s.Config.Clone()
-					cfg.ProxyPort = n
-					v.do(ipc.Command{Op: ipc.OpConfigure, Settings: &cfg.Settings}, func(err string) { v.portErr = err })
+					v.configureThen(func(c *config.Settings) { c.ProxyPort = n }, func(err string) { v.portErr = err })
 				}
 			})
 		})
@@ -263,7 +261,7 @@ func (v *view) proxySection() {
 
 func (v *view) helperSection() {
 	h := v.s.Helper
-	v.section("Helper", "Some apps ignore the system proxy settings. The helper, which runs as root, lets app rules cover all of their traffic.", func() {
+	v.section("Helper", "Some apps ignore the system proxy settings. The helper, which runs as root, lets app and IP rules cover all of their traffic, if no rule needs the name of a site to keep traffic on the exit node.", func() {
 		if !h.Running {
 			const command = "sudo sluice helper install"
 			v.field("Not installed", command, func() {

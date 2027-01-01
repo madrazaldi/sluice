@@ -153,7 +153,15 @@ func TestInside(t *testing.T) {
 	if err := os.MkdirAll(cgroupFS+unit, 0o755); err != nil {
 		t.Skipf("cannot use control groups here: %v", err)
 	}
-	t.Cleanup(func() { os.Remove(cgroupFS + unit); os.Remove(cgroupFS + slice) })
+	t.Cleanup(func() {
+		move(os.Getpid(), own)
+		os.Remove(cgroupFS + unit + "/" + selfGroup)
+		os.Remove(cgroupFS + unit)
+		os.Remove(cgroupFS + slice)
+	})
+	if err := move(os.Getpid(), unit); err != nil { // sluice is a program of the user, too
+		t.Skipf("cannot use control groups here: %v", err)
+	}
 
 	_, pid := start("", "sleep", "", "unshare", "-n")
 	time.Sleep(100 * time.Millisecond)
@@ -208,9 +216,9 @@ func TestInside(t *testing.T) {
 	}
 	set := func(mode rules.Mode, internal []netip.Prefix, list ...rules.Rule) {
 		t.Helper()
-		p := NewPolicy(mode, list, internal)
+		p, err := NewPolicy(mode, list, internal)
 		if p == nil {
-			t.Fatal("no policy")
+			t.Fatalf("no policy: %v", err)
 		}
 		if err := c.Set(p); err != nil {
 			t.Fatal(err)
@@ -236,8 +244,29 @@ func TestInside(t *testing.T) {
 	check("tailnet subnet", blocked, blocked)
 	set(rules.Exclude, nil, rules.Rule{App: "test-app"}) // the unit's name
 	check("by unit", direct, direct)
-	set(rules.Include, nil, app)
-	check("include", blocked, direct)
+	set(rules.Include, nil, rules.Rule{Site: "203.0.113.0/24"})
+	check("include another network", direct, direct)
+	set(rules.Include, nil, rules.Rule{Site: "198.51.100.0/24"})
+	check("include", blocked, blocked)
+
+	// sluice decides about its own connections, whatever the address.
+	self := func() string {
+		c, err := net.DialTimeout("tcp", far+":80", 400*time.Millisecond)
+		if err != nil {
+			return "blocked"
+		}
+		c.Close()
+		return "direct"
+	}
+	for _, m := range []struct {
+		mode rules.Mode
+		site string
+	}{{rules.Exclude, "198.51.100.0/24"}, {rules.Include, "203.0.113.0/24"}} {
+		set(m.mode, nil, rules.Rule{Site: m.site})
+		if got := self(); got != "blocked" {
+			t.Errorf("%s %s: sluice's own connection was %s", m.mode, m.site, got)
+		}
+	}
 
 	// Disconnecting undoes everything.
 	c.Set(nil)
@@ -279,13 +308,19 @@ func TestPolicy(t *testing.T) {
 		{rules.Exclude, rules.List{r("!@firefox")}, -1},
 		{rules.Exclude, rules.List{r("a.com"), r("@firefox"), r("b.com @x")}, 1},
 		{rules.Exclude, rules.List{r("1.1.1.1"), r("!8.8.8.8")}, 2},
-		{rules.Include, rules.List{r("@firefox")}, 1},
+		{rules.Include, rules.List{r("1.1.1.1")}, 1},
+		{rules.Include, rules.List{r("1.1.1.1"), r("!a.com"), r("!@x")}, 2},
+		// A new program could connect before it is recognized.
+		{rules.Include, rules.List{r("@firefox")}, -1},
+		// Nobody knows when a program that ignores the proxy connects to a.com.
+		{rules.Exclude, rules.List{r("@firefox"), r("!a.com")}, -1},
+		{rules.Exclude, rules.List{r("@firefox"), r("!1.1.1.1 @firefox")}, -1},
 		{rules.Include, nil, 0},
 		// A program that ignores the proxy could reach a.com directly.
-		{rules.Include, rules.List{r("@firefox"), r("a.com")}, -1},
+		{rules.Include, rules.List{r("1.1.1.1"), r("a.com")}, -1},
 	} {
 		got := -1
-		if p := NewPolicy(c.mode, c.list, nil); p != nil {
+		if p, _ := NewPolicy(c.mode, c.list, nil); p != nil {
 			got = len(p.Rules)
 		}
 		if got != c.want {

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -178,7 +180,7 @@ func (s *server) claim(uid uint32, x *session) bool {
 type session struct {
 	s     *server
 	uid   uint32
-	self  string // the executable of the client
+	self  int // the client's process
 	p     *Policy
 	slice string
 
@@ -201,23 +203,14 @@ func (s *server) newSession(cred *unix.Ucred, p *Policy) (*session, error) {
 		return nil, err
 	}
 	p.Rules = list
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", cred.Pid))
-	if err != nil {
-		return nil, err
-	}
 	return &session{
-		s: s, uid: cred.Uid, self: strings.TrimSuffix(exe, " (deleted)"), p: p, slice: s.slice(cred.Uid),
+		s: s, uid: cred.Uid, self: int(cred.Pid), p: p, slice: s.slice(cred.Uid),
 		known: map[int]known{}, groups: map[string]bool{},
 	}, nil
 }
 
 // listed decides whether a program belongs in the group of listed ones.
 func (x *session) listed(pid int, exe string) bool {
-	if exe == x.self {
-		// sluice decides about each connection itself, so its own traffic must
-		// never be marked. In Include mode unlisted programs are.
-		return x.p.Mode == rules.Include
-	}
 	if k, ok := x.known[pid]; ok && k.exe == exe {
 		return k.listed
 	}
@@ -238,8 +231,54 @@ func (x *session) listed(pid int, exe string) bool {
 // Users can create groups with any name.
 var safeGroup = regexp.MustCompile(`^(/[A-Za-z0-9_.@:\\-]+)+$`)
 
+// selfGroup is the control group of sluice itself. It decides about each
+// connection on its own, so its traffic must never be marked. It stays there as
+// long as it runs, because sockets keep the group they were opened in.
+const selfGroup = "sluice.self"
+
+// inside returns the control group of a process, and whether the packet rules
+// apply to it.
+func (x *session) inside(pid int) (string, bool) {
+	g, ok := cgroupOf(pid)
+	return g, ok && strings.HasPrefix(g, x.slice+"/") && safeGroup.MatchString(g)
+}
+
+func (x *session) group(name string) error {
+	if err := os.Mkdir(cgroupFS+name, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	x.groups[name] = true
+	return nil
+}
+
+// exempt puts sluice in a group of its own.
+func (x *session) exempt() error {
+	g, ok := cgroupOf(x.self)
+	if !ok {
+		return errors.New("cannot find the control group of sluice")
+	}
+	if !strings.HasPrefix(g, x.slice+"/") {
+		return nil // the packet rules do not apply to it
+	}
+	if strings.HasSuffix(g, "/"+selfGroup) {
+		x.groups[g] = true
+		return nil
+	}
+	if !safeGroup.MatchString(g) {
+		return fmt.Errorf("sluice runs in a control group with an unusual name: %q", g)
+	}
+	to := strings.TrimSuffix(g, "/"+proc.Cgroup) + "/" + selfGroup
+	if err := x.group(to); err != nil {
+		return err
+	}
+	return move(x.self, to)
+}
+
 // apply puts every listed program in a group and updates the packet rules.
 func (x *session) apply() error {
+	if err := x.exempt(); err != nil {
+		return err
+	}
 	procs, err := os.ReadDir("/proc")
 	if err != nil {
 		return err
@@ -260,10 +299,11 @@ func (x *session) apply() error {
 			continue // a kernel thread, or gone
 		}
 		alive[pid] = true
-		group, ok := cgroupOf(pid)
-		if !ok || !strings.HasPrefix(group, x.slice+"/") || !safeGroup.MatchString(group) {
+		group, ok := x.inside(pid)
+		if !ok || pid == x.self {
 			continue
 		}
+		group = strings.TrimSuffix(group, "/"+selfGroup) // started by sluice
 		unit, in := strings.CutSuffix(group, "/"+proc.Cgroup)
 		want := x.listed(pid, strings.TrimSuffix(exe, " (deleted)"))
 		if want == in {
@@ -275,11 +315,10 @@ func (x *session) apply() error {
 		to := unit
 		if want {
 			to = group + "/" + proc.Cgroup
-			if err := os.Mkdir(cgroupFS+to, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			if err := x.group(to); err != nil {
 				log.Printf("cannot group process %d: %v", pid, err)
 				continue
 			}
-			x.groups[to] = true
 		}
 		if err := move(pid, to); err != nil && !errors.Is(err, unix.ESRCH) {
 			log.Printf("cannot group process %d: %v", pid, err)
@@ -327,6 +366,9 @@ func (x *session) table() string { return fmt.Sprintf("inet sluice_%d", x.uid) }
 
 // script returns the packet rules for the current groups. Existing connections
 // keep their route, because they are bound to an address.
+//
+// A packet can lack what is needed to tell where it is from. Comparisons then
+// fail, also those with "!=", so only what does match ever leads to a mark.
 func (x *session) script() string {
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
@@ -338,16 +380,22 @@ func (x *session) script() string {
 	w("table %s", x.table())
 	w("delete table %s", x.table())
 	w("table %s {", x.table())
+	level, name := groupMatch(x.slice)
 	w("chain output {")
 	w("type route hook output priority mangle; policy accept;")
-	w("meta skuid != %d accept", x.uid)
-	w("meta mark & %s != 0 accept", markMask)
-	level, name := groupMatch(x.slice)
-	w("socket cgroupv2 level %d != %s accept", level, name)
+	w("meta skuid %d meta mark & %s == 0 socket cgroupv2 level %d %s jump decide", x.uid, markMask, level, name)
+	w("}")
+	w("chain decide {")
 	w("ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } accept")
 	w("ip6 daddr { ::/127, fc00::/7, fe80::/10, ff00::/8 } accept")
 	for _, p := range x.p.Internal {
 		w("%s accept", daddr(p))
+	}
+	groups := slices.Sorted(maps.Keys(x.groups))
+	for _, g := range groups {
+		if level, name := groupMatch(g); strings.HasSuffix(g, "/"+selfGroup) {
+			w("socket cgroupv2 level %d %s accept", level, name)
+		}
 	}
 	nets := slices.Clone(x.p.Rules)
 	slices.SortStableFunc(nets, func(a, b rules.Rule) int {
@@ -364,14 +412,10 @@ func (x *session) script() string {
 			w("%s %s", daddr(p), verdict)
 		}
 	}
-	groups := []string{}
-	for g := range x.groups {
-		groups = append(groups, g)
-	}
-	slices.Sort(groups)
 	for _, g := range groups {
-		level, name := groupMatch(g)
-		w("socket cgroupv2 level %d %s %s", level, name, listed)
+		if level, name := groupMatch(g); !strings.HasSuffix(g, "/"+selfGroup) {
+			w("socket cgroupv2 level %d %s %s", level, name, listed)
+		}
 	}
 	if x.p.Mode == rules.Include {
 		w("%s", rest)
@@ -408,14 +452,17 @@ func (x *session) release() {
 		}
 	}
 	for g := range x.groups {
-		unit := strings.TrimSuffix(g, "/"+proc.Cgroup)
+		unit := path.Dir(g)
 		for range 20 { // processes may be forking
 			b, err := os.ReadFile(cgroupFS + g + "/cgroup.procs")
 			if err != nil {
 				break
 			}
+			if strings.TrimSpace(string(b)) == strconv.Itoa(x.self) {
+				break
+			}
 			for _, pid := range strings.Fields(string(b)) {
-				if n, err := strconv.Atoi(pid); err == nil {
+				if n, err := strconv.Atoi(pid); err == nil && n != x.self {
 					move(n, unit)
 				}
 			}

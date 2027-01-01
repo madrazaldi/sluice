@@ -56,7 +56,7 @@ Everything is also available from the command line; see `sluice help`.
 
 If several rules match a connection, the one for the **most specific site** decides. For the same site,
 a rule that names the app goes first, then exceptions. Rules for a whole app decide only if no site rule
-does. The window and `sluice test example.com --app firefox` tell which rule decides, and why.
+does. The window and `sluice test --app firefox example.com` tell which rule decides, and why.
 
 IP rules apply when a program connects to an address. They are not compared with the addresses that
 a domain resolves to.
@@ -77,7 +77,7 @@ the exit node.
 |---|---|---|
 | Apps that follow the system proxy settings (browsers, most desktop apps) | site and app rules | site and app rules |
 | Apps with their own proxy setting | point them at `127.0.0.1:19840` | same |
-| Everything else, including UDP | always the exit node | app rules with the helper; otherwise the exit node, or `sluice run -- app` to go around it |
+| Everything else, including UDP | always the exit node | in Exclude mode, app rules with the helper; otherwise the exit node, or `sluice run -- app` to go around it |
 
 So without the helper, in **Include** mode, apps that ignore the system proxy settings use the exit node
 although they are not listed. In Exclude mode, sluice warns about listed apps that do.
@@ -85,9 +85,16 @@ although they are not listed. In Exclude mode, sluice warns about listed apps th
 **The helper** (Linux, optional) lets app and IP rules cover all traffic of a program, also if it runs
 already: `sudo sluice helper install`. It is a small service that runs as root. It puts the listed
 programs into control groups and marks their packets with nftables the way Tailscale marks its own. It
-needs the `nft` command, systemd and Tailscale's default (kernel) networking. It does not see names, so
-site rules still need the proxy, and in Include mode it only acts while no site is listed by name. When
-sluice stops, for whatever reason, the helper undoes everything.
+needs the `nft` command, systemd and Tailscale's default (kernel) networking.
+
+The helper does not see the names of sites, and it notices a new program only after a moment. So that
+nothing leaves the exit node by mistake, it does not act
+
+- in Exclude mode, while there is an exception for a site, like `!bank.com`;
+- in Include mode, while an app or a site is listed by name. Only IP rules work with it there.
+
+The settings and `sluice doctor` say so then. When sluice stops, for whatever reason, the helper undoes
+everything.
 
 **`sluice run -- COMMAND`** starts a program that goes around the exit node, whatever the rules.
 With `--follow-rules`, your rules apply to it instead.

@@ -379,6 +379,39 @@ func TestCacheEviction(t *testing.T) {
 	}
 }
 
+// Another router is another network, and an unknown one is never taken for the
+// last: its rules could apply to a network that the user does not trust.
+func TestRouter(t *testing.T) {
+	var moves atomic.Int32
+	d := tied(anyServer[0].addr)
+	d.OnChange = func(moved bool) {
+		if moved {
+			moves.Add(1)
+		}
+	}
+	for i, c := range []struct {
+		id    string
+		err   error
+		want  string
+		moves int32
+	}{
+		{"", nil, "", 0}, {"home", nil, "home", 0}, {"", nil, "", 0}, {"home", nil, "home", 0},
+		{"", errors.New("offline"), "", 0}, {"", nil, "", 0}, {"cafe", nil, "cafe", 1},
+	} {
+		d.find = func() (link, error) {
+			if c.err != nil {
+				return link{}, c.err
+			}
+			return link{name: "fake0", index: 1, net: Network{ID: c.id, Name: "same"}}, nil
+		}
+		d.refresh()
+		time.Sleep(10 * time.Millisecond)
+		if got := d.Network().ID; got != c.want || moves.Load() != c.moves {
+			t.Errorf("step %d: %q, moved %d times; want %+v", i, got, moves.Load(), c)
+		}
+	}
+}
+
 // Names that do not exist must not be asked again through the exit node. Dead
 // servers must be reported, and only replaced if the user allows it.
 func TestDNSFallback(t *testing.T) {
@@ -399,6 +432,21 @@ func TestDNSFallback(t *testing.T) {
 		cancel()
 		if err == nil || d.DNSFellBack() != c.fellBack {
 			t.Errorf("%+v: fell back: %v, %v", c, d.DNSFellBack(), err)
+		}
+
+		// The same for programs started with "sluice run".
+		asked := false
+		d.system = func(context.Context, string, []byte) ([]byte, error) { asked = true; return []byte("x"), nil }
+		d.setFellBack(!c.fellBack)
+		q, _ := (&dnsmessage.Message{Questions: []dnsmessage.Question{{
+			Name: dnsmessage.MustNewName("missing.invalid."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+		}}}).Pack()
+		ctx, cancel = context.WithTimeout(t.Context(), 8*time.Second)
+		_, err = d.Exchange(ctx, "udp", q)
+		cancel()
+		failed := c.stub.dead && !c.fallback
+		if asked != c.fellBack || (err != nil) != failed || (!failed && d.DNSFellBack() != c.fellBack) {
+			t.Errorf("%+v: exchange asked the system: %v; fell back: %v, %v", c, asked, d.DNSFellBack(), err)
 		}
 	}
 }

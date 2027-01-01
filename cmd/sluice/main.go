@@ -422,7 +422,14 @@ func (c *cli) run(cmd string) (int, error) {
 		}
 		return 0, autostart.Enable(self)
 	case "restore":
-		return 0, app.Restore(c.dir)
+		left, err := app.Restore(c.dir)
+		if err != nil {
+			return 1, err
+		}
+		if len(left) > 0 {
+			return 1, errOutOfReach(left)
+		}
+		return 0, nil
 	case "uninstall":
 		purge := fs.Bool("purge", false, "")
 		if err := c.flags(fs, 0, 0); err != nil {
@@ -538,6 +545,11 @@ func (c *cli) doctor(ctx context.Context, asJSON bool) (int, error) {
 	return code, w.Flush()
 }
 
+func errOutOfReach(left []string) error {
+	return fmt.Errorf("the proxy settings of %s are out of reach now, but were changed by sluice; "+
+		"enable the network service, or log in to that desktop, and try again", strings.Join(left, ", "))
+}
+
 // uninstall undoes everything outside of the program itself.
 func (c *cli) uninstall(purge bool) (int, error) {
 	if _, err := status(c.c); err == nil {
@@ -550,19 +562,22 @@ func (c *cli) uninstall(purge bool) (int, error) {
 		}
 	}
 	// It holds the lock until the settings are restored.
-	err := app.Restore(c.dir)
+	left, err := app.Restore(c.dir)
 	for range 50 {
 		if !errors.Is(err, app.ErrRunning) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
-		err = app.Restore(c.dir)
+		left, err = app.Restore(c.dir)
 	}
 	if err != nil {
 		return 1, err
 	}
 	if err := autostart.Disable(); err != nil {
 		return 1, err
+	}
+	if len(left) > 0 { // the backup is in the directory that --purge deletes
+		return 1, errOutOfReach(left)
 	}
 	fmt.Fprintln(c.out, "The system proxy settings are as before, and sluice does not start at login.")
 	if purge {

@@ -95,18 +95,24 @@ func ParseRule(text string) (Rule, error) {
 }
 
 // ParseSites reads any number of sites separated by spaces, commas, semicolons
-// or newlines. "#" starts a comment. Either all of them are valid or none is
-// returned.
+// or newlines. Other rules must be separated by commas, semicolons or newlines.
+// "#" starts a comment. Either all rules are valid or none is returned.
 func ParseSites(text string) (List, error) {
 	var out List
 	for _, line := range strings.Split(text, "\n") {
 		line, _, _ = strings.Cut(line, "#")
-		for _, f := range strings.FieldsFunc(line, func(r rune) bool { return unicode.IsSpace(r) || r == ',' || r == ';' }) {
-			r, err := ParseRule(f)
-			if err != nil {
-				return nil, err
+		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ';' }) {
+			fields := strings.Fields(part)
+			if strings.Contains(part, "@") { // "SITE @APP" is one rule
+				fields = []string{part}
 			}
-			out = out.Add(r)
+			for _, f := range fields {
+				r, err := ParseRule(f)
+				if err != nil {
+					return nil, err
+				}
+				out = out.Add(r)
+			}
 		}
 	}
 	if len(out) == 0 {

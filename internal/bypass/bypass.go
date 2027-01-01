@@ -72,6 +72,8 @@ type Dialer struct {
 
 	find func() (link, error) // replaced by tests
 	bind func(link, *net.Dialer)
+	// system asks the system's DNS servers.
+	system func(ctx context.Context, network string, query []byte) ([]byte, error)
 
 	finding singleflight.Group
 
@@ -82,13 +84,14 @@ type Dialer struct {
 	watched  bool
 	servers  []server // instead of the network's own
 	strict   bool     // never ask the system's resolver
+	router   string   // ID of the last known network
 	fellBack bool     // had to ask it last time
 	res      resolver
 }
 
 // New returns a Dialer.
 func New(internalName func(string) (bool, error), internalAddr func(netip.Addr) bool, onChange func(moved bool)) *Dialer {
-	d := &Dialer{InternalName: internalName, InternalAddr: internalAddr, OnChange: onChange, find: findLink, bind: bindTo}
+	d := &Dialer{InternalName: internalName, InternalAddr: internalAddr, OnChange: onChange, find: findLink, bind: bindTo, system: SystemExchange}
 	d.res.dial = d.dialBound
 	return d
 }
@@ -139,7 +142,7 @@ func (d *Dialer) Watch(ctx context.Context) {
 	d.link()
 	// DNS servers and the router's address become known a little later than the
 	// interface.
-	again := time.NewTimer(time.Second)
+	again, tries := time.NewTimer(time.Second), 0
 	defer again.Stop()
 	for {
 		select {
@@ -147,9 +150,13 @@ func (d *Dialer) Watch(ctx context.Context) {
 			return
 		case <-changed:
 			again.Reset(3 * time.Second)
+			tries = 0
 		case <-again.C:
 		}
-		d.refresh()
+		if l, err := d.refresh(); err == nil && l.net.ID == "" && tries < 5 {
+			tries++
+			again.Reset(5 * time.Second)
+		}
 		d.notify(false)
 	}
 }
@@ -199,16 +206,18 @@ func (d *Dialer) refresh() (link, error) {
 		l, err := d.find()
 		d.mu.Lock()
 		old := d.cur
-		if l.net.ID == "" && l.equal(old) && l.net.Name == old.net.Name {
-			l.net.ID = old.net.ID // it is not always in the neighbor table
-		}
 		if err == nil {
 			d.cur = l
 		}
 		recovered := d.err != nil && err == nil
+		moved := err == nil && old.name != "" && !old.equal(l)
+		if err == nil && l.net.ID != "" {
+			moved = moved || (d.router != "" && d.router != l.net.ID)
+			d.router = l.net.ID
+		}
 		d.err, d.checked = err, time.Now()
 		d.mu.Unlock()
-		if moved := err == nil && old.name != "" && !old.equal(l); moved {
+		if moved {
 			d.res.flush()
 			d.notify(true)
 		} else if recovered || (err == nil && old.net != l.net) {
@@ -219,9 +228,12 @@ func (d *Dialer) refresh() (link, error) {
 	return v.(link), err
 }
 
-// Network returns the network the computer is in.
+// Network returns the network the computer is in, as far as it is known.
 func (d *Dialer) Network() Network {
-	l, _ := d.link()
+	l, err := d.link()
+	if err != nil {
+		return Network{}
+	}
 	return l.net
 }
 

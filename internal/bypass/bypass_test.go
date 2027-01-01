@@ -1,0 +1,285 @@
+package bypass
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// dnsServer answers A queries over UDP with TC set and over TCP with the data.
+func dnsServer(t *testing.T, queries *atomic.Int32) netip.AddrPort {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := net.ListenPacket("udp", ln.Addr().String())
+	if err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { ln.Close(); pc.Close() })
+	answer := func(b []byte, tcp bool) []byte {
+		queries.Add(1)
+		var m dnsmessage.Message
+		if m.Unpack(b) != nil {
+			return nil
+		}
+		m.Response = true
+		ip := [4]byte{203, 0, 113, 1}
+		q := m.Questions[0]
+		if strings.HasPrefix(q.Name.String(), "intranet.") {
+			ip = [4]byte{127, 0, 0, 1}
+		}
+		switch {
+		case strings.HasPrefix(q.Name.String(), "missing."):
+			m.RCode = dnsmessage.RCodeNameError
+		case q.Type == dnsmessage.TypeA && !tcp:
+			m.Truncated = true
+		case q.Type == dnsmessage.TypeA:
+			m.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: 60},
+				Body:   &dnsmessage.AResource{A: ip},
+			}}
+		}
+		out, _ := m.Pack()
+		return out
+	}
+	go func() {
+		b := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			pc.WriteTo([]byte("garbage"), from) // must be ignored
+			pc.WriteTo(answer(b[:n], false), from)
+		}
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			b := make([]byte, 1500)
+			n, _ := c.Read(b)
+			out := answer(b[2:n], true)
+			c.Write(append([]byte{byte(len(out) >> 8), byte(len(out))}, out...))
+			c.Close()
+		}
+	}()
+	return netip.MustParseAddrPort(ln.Addr().String())
+}
+
+func TestResolver(t *testing.T) {
+	var queries atomic.Int32
+	servers := []netip.AddrPort{dnsServer(t, &queries)}
+	r := &resolver{dial: func(ctx context.Context, network string, a netip.AddrPort) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, a.String())
+	}}
+	ips, err := r.lookup(t.Context(), "example.com", servers)
+	if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.1" {
+		t.Fatalf("lookup: %v, %v", ips, err)
+	}
+	n := queries.Load()
+	if _, err := r.lookup(t.Context(), "example.com", servers); err != nil || queries.Load() != n {
+		t.Errorf("second lookup was not cached: %v", err)
+	}
+	r.flush()
+	if r.lookup(t.Context(), "example.com", servers); queries.Load() == n {
+		t.Error("flush did not clear the cache")
+	}
+	if _, err := r.lookup(t.Context(), "missing.example", servers); err == nil || !strings.Contains(err.Error(), "no such host") {
+		t.Errorf("missing name: %v", err)
+	}
+}
+
+var errTied = errors.New("tied to the interface")
+
+// tied returns a Dialer on a fake interface. Its connections fail with errTied,
+// which tells them apart from the system's, except those to the DNS server.
+func tied(dns netip.AddrPort) *Dialer {
+	d := New(func(h string) (bool, error) { return h == "corp.example", nil }, nil, nil)
+	d.find = func() (link, error) { return link{name: "fake0", index: 1, dns: []netip.AddrPort{dns}}, nil }
+	d.bind = func(_ link, nd *net.Dialer) {
+		nd.Control = func(_, address string, _ syscall.RawConn) error {
+			if address == dns.String() {
+				return nil
+			}
+			return errTied
+		}
+	}
+	return d
+}
+
+func TestDial(t *testing.T) {
+	var queries atomic.Int32
+	d := tied(dnsServer(t, &queries))
+	web, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer web.Close()
+	_, port, _ := net.SplitHostPort(web.Addr().String())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, host := range []string{"example.com", "203.0.113.9", "[2001:db8::1]"} {
+		if _, err := d.Dial(ctx, "tcp", host+":443"); !errors.Is(err, errTied) {
+			t.Errorf("%s: %v; want a connection tied to the interface", host, err)
+		}
+	}
+	// Local addresses, and names that lead to one, use the system's routes.
+	for _, host := range []string{"127.0.0.1", "intranet.example"} {
+		c, err := d.Dial(ctx, "tcp", host+":"+port)
+		if err != nil {
+			t.Errorf("%s: %v", host, err)
+			continue
+		}
+		c.Close()
+	}
+	n := queries.Load()
+	if _, err := d.Dial(ctx, "tcp", "corp.example:443"); errors.Is(err, errTied) || queries.Load() != n {
+		t.Errorf("asked the wrong DNS server for an internal name: %v", err)
+	}
+	unknown := errors.New("unknown")
+	known := d.InternalName
+	d.InternalName = func(string) (bool, error) { return false, unknown }
+	if _, err := d.Dial(ctx, "tcp", "maybe.corp.example:443"); !errors.Is(err, unknown) || queries.Load() != n {
+		t.Errorf("went on without knowing the internal names: %v", err)
+	}
+	d.InternalName = known
+	d.InternalAddr = func(ip netip.Addr) bool { return ip.String() == "127.0.0.2" }
+	if _, err := d.Dial(ctx, "tcp", "127.0.0.2:1"); errors.Is(err, errTied) {
+		t.Error("tailnet subnet was not left to the system")
+	}
+}
+
+func TestDialAddr(t *testing.T) {
+	var queries atomic.Int32
+	d := tied(dnsServer(t, &queries))
+	c, err := d.DialAddr(t.Context(), "udp", DNSAddr)
+	if err != nil {
+		t.Fatalf("DNS: %v", err)
+	}
+	c.Close()
+	for _, a := range []string{"203.0.113.9:443", "192.168.1.5:80"} {
+		if _, err := d.DialAddr(t.Context(), "tcp", netip.MustParseAddrPort(a)); !errors.Is(err, errTied) {
+			t.Errorf("%s: %v", a, err)
+		}
+	}
+	for _, a := range []string{"127.0.0.1:80", "100.100.100.100:53", "169.254.169.254:80"} {
+		if _, err := d.DialAddr(t.Context(), "tcp", netip.MustParseAddrPort(a)); err == nil || errors.Is(err, errTied) {
+			t.Errorf("%s must be refused: %v", a, err)
+		}
+	}
+}
+
+func TestNetworkChange(t *testing.T) {
+	changed := make(chan struct{}, 4)
+	d := New(nil, nil, func() { changed <- struct{}{} })
+	cur, err := link{name: "a"}, error(nil)
+	d.find = func() (link, error) { return cur, err }
+	next := func() { d.checked = time.Time{}; d.link() }
+	next()
+	next()
+	err = errOffline
+	next()
+	if d.Check() == nil {
+		t.Error("no error while offline")
+	}
+	cur, err = link{name: "b"}, nil
+	next()
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		t.Fatal("change was not reported")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if len(changed) != 0 {
+		t.Error("reported more than one change")
+	}
+}
+
+func TestParseScutil(t *testing.T) {
+	nwi := `Network information
+
+IPv4 network interface information
+   utun4 : flags      : 0x5 (IPv4,DNS)
+     en0 : flags      : 0x5 (IPv4,DNS)
+
+Network interfaces: utun4 en0 en7
+`
+	if got := parseNWI(nwi); got != "en0" {
+		t.Errorf("interface: %q", got)
+	}
+	if got := parseNWI("Network interfaces: utun4\n"); got != "" {
+		t.Errorf("interface: %q", got)
+	}
+	dns := `DNS configuration
+
+resolver #1
+  nameserver[0] : 100.100.100.100
+  if_index : 22 (utun4)
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  search domain[0] : lan
+  nameserver[0] : 192.0.2.1
+  nameserver[1] : 2001:db8::53
+  if_index : 14 (en0)
+  flags    : Scoped, Request A records
+
+resolver #2
+  nameserver[0] : 100.100.100.100
+  if_index : 22 (utun4)
+`
+	if got := parseScutilDNS(dns, "en0"); !slices.Equal(got, []string{"192.0.2.1", "2001:db8::53"}) {
+		t.Errorf("DNS: %v", got)
+	}
+}
+
+func TestUsableDNS(t *testing.T) {
+	got := usableDNS([]string{"127.0.0.53", "100.100.100.100", "192.0.2.1", "192.0.2.1", "x", "fe80::1%3"})
+	if len(got) != 2 || got[0].String() != "192.0.2.1:53" || got[1].String() != "[fe80::1%3]:53" {
+		t.Errorf("got %v", got)
+	}
+}
+
+// TestLive uses the real network interface and the internet.
+func TestLive(t *testing.T) {
+	if os.Getenv("SLUICE_TEST_LIVE_BYPASS") == "" {
+		t.Skip("set SLUICE_TEST_LIVE_BYPASS=1 to run")
+	}
+	l, err := findLink()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("interface %s, %d DNS servers, IPv6 %v", l.name, len(l.dns), l.ipv6)
+	d := New(nil, nil, nil)
+	if err := d.Check(); err != nil {
+		t.Logf("check: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	c, err := d.Dial(ctx, "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if len(l.dns) == 0 {
+		t.Error("no DNS servers found")
+	} else if _, err := d.res.lookup(ctx, "example.com", l.dns); err != nil {
+		t.Errorf("asking them: %v", err)
+	}
+}

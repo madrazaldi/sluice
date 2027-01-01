@@ -62,6 +62,10 @@ func TestDescribe(t *testing.T) {
 
 func TestInternal(t *testing.T) {
 	w := New(nil)
+	if _, err := w.InternalName("example.com"); err == nil {
+		t.Error("claims to know the names before reading them")
+	}
+	w.namesErr = nil
 	w.routes = subnets(sample(), &ipn.Prefs{RouteAll: true})
 	w.names = splitNames(&tailcfg.DNSConfig{Routes: map[string][]*dnstype.Resolver{"Corp.example.": nil, ".": nil}})
 	for ip, want := range map[string]bool{"203.0.113.5": true, "8.8.8.8": false} { // never the default route

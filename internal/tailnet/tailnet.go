@@ -70,7 +70,11 @@ type Watcher struct {
 
 // New returns a Watcher that calls onChange whenever Status changes.
 func New(onChange func()) *Watcher {
-	return &Watcher{onChange: onChange, status: Status{Phase: Unavailable}}
+	return &Watcher{
+		onChange: onChange,
+		status:   Status{Phase: Unavailable},
+		namesErr: errors.New("still reading Tailscale's state; try again"),
+	}
 }
 
 // Status returns the latest known status.

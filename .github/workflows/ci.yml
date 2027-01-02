@@ -69,14 +69,24 @@ jobs:
         run: go test -count=1 -v -run TestLive ./internal/sysproxy
         env:
           SLUICE_TEST_LIVE_SYSPROXY: "1"
-      - run: make app
+      # GLFW insists on a graphics card, which this virtual machine lacks. For the
+      # test only, let it use the software renderer.
       - name: Launch the app
-        run: ./scripts/smoke-macos.sh
+        run: |
+          cp -R "$(go list -m -f '{{.Dir}}' github.com/go-gl/glfw/v3.4/glfw)" "$RUNNER_TEMP/glfw"
+          chmod -R u+w "$RUNNER_TEMP/glfw"
+          file="$(grep -rl 'ADD_ATTRIB(NSOpenGLPFAAccelerated)' "$RUNNER_TEMP/glfw")"
+          sed -i '' '/ADD_ATTRIB(NSOpenGLPFAAccelerated)/d' "$file"
+          cp go.mod go.sum "$RUNNER_TEMP/"
+          go mod edit -replace="github.com/go-gl/glfw/v3.4/glfw=$RUNNER_TEMP/glfw" "$RUNNER_TEMP/go.mod"
+          GOFLAGS="-modfile=$RUNNER_TEMP/go.mod" make app
+          ./scripts/smoke-macos.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: macos-screenshots
           path: dist/screenshots
+      - run: make app # without the change above
       - run: ditto -c -k --keepParent dist/sluice.app dist/sluice-macos-arm64.zip
       - uses: actions/upload-artifact@v7
         with:

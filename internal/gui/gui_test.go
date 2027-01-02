@@ -954,6 +954,7 @@ func TestOutdatedRow(t *testing.T) {
 	u.click("nav-rules")
 	quiet := func(what string) {
 		t.Helper()
+		time.Sleep(20 * time.Millisecond) // commands are sent in the background
 		for len(u.queue) > 0 {
 			(<-u.queue)()
 		}
@@ -1004,9 +1005,30 @@ func TestOutdatedRow(t *testing.T) {
 		quiet(name)
 	}
 
+	// Nor if taller rows push it off the screen only in the end.
+	s.Include = nil
+	for i := range 6 {
+		s.Include = append(s.Include, rules.Rule{Site: fmt.Sprintf("%d.example", i), Except: true})
+	}
+	s.Exclude = append(s.Exclude[:6:6], group("a.example", "b.example")...)
+	s.Include = append(s.Include, group("a.example", "b.example", "c.example")...)
+	u.w.Resize(fyne.NewSize(width, 720))
+	u.v.set(s)
+	o, _ = u.find("remove-group-g")
+	last := o.(*button)
+	u.w.Canvas().Focus(last)
+	other = s
+	other.Mode = rules.Include
+	u.v.set(other)
+	if now, _ := u.find("remove-group-g"); now != nil {
+		t.Fatal("the group is still on screen")
+	}
+	last.Tapped(nil)
+	quiet("after it was pushed off the screen")
+
 	// Nor does one while the mode is changing.
 	u.v.set(s)
-	o, _ = u.find("use-first.example")
+	o, _ = u.find("use-0.example")
 	u.v.rules.switchMode(rules.Include)
 	if !o.(*toggle).off {
 		t.Error("the rules can be switched while the mode changes")

@@ -318,7 +318,6 @@ func (p *rulesPage) fill() {
 	if !slices.Equal(list, p.of) {
 		p.of, p.hints = list, nil
 	}
-	p.fills++
 	p.mode, p.profile = p.s.Mode, p.s.Title()
 	q := strings.ToLower(strings.TrimSpace(p.search.Text))
 	match := func(r rules.Rule) bool {
@@ -374,6 +373,7 @@ func (p *rulesPage) fill() {
 			p.list.SetItemHeight(i, now)
 		}
 	}
+	p.fills++ // after the refreshes above, which also use rows that end up off screen
 	p.list.Refresh()
 	c := p.win.Canvas()
 	if f, ok := c.Focused().(interface{ gone() bool }); ok && f.gone() {

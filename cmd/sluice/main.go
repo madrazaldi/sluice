@@ -27,7 +27,6 @@ import (
 	"github.com/madrazaldi/sluice/internal/app"
 	"github.com/madrazaldi/sluice/internal/autostart"
 	"github.com/madrazaldi/sluice/internal/config"
-	"github.com/madrazaldi/sluice/internal/gui"
 	"github.com/madrazaldi/sluice/internal/helper"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/logfile"
@@ -191,8 +190,11 @@ func (c *cli) run(cmd string) (int, error) {
 		if _, err := status(c.c); err != nil {
 			return 1, fmt.Errorf("%w; start it first", err)
 		}
-		gui.Run(c.c, tray.AppIcon(256))
-		return 0, nil
+		window, err := app.Window()
+		if err != nil {
+			return 1, err
+		}
+		return 1, syscall.Exec(window, []string{window}, append(os.Environ(), "SLUICE_DIR="+c.dir))
 	case "quit":
 		// The reply may be lost while the process shuts down.
 		c.c.Do(ipc.Command{Op: ipc.OpQuit})

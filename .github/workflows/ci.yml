@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Install what the window is built with
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libgles2-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
       - name: Allow unprivileged user namespaces (for the sandbox test)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: test -z "$(gofmt -l .)"
@@ -27,22 +29,28 @@ jobs:
       - run: make cross
 
   packages:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: shellcheck scripts/*.sh packaging/*.sh
+      - run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libgles2-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev xvfb
       - run: ./scripts/package-linux.sh 0.0.1
-      - run: sudo apt-get install -y ./dist/sluice-0.0.1-linux-amd64.deb
+      - run: sudo apt-get install -y ./dist/sluice-0.0.1-linux-${{ matrix.arch }}.deb
       - name: Use the installed package
         run: ./scripts/smoke-linux.sh
       - run: sudo apt-get remove -y sluice
       - run: test ! -e /etc/apparmor.d/sluice
       - uses: actions/upload-artifact@v7
         with:
-          name: sluice-linux
+          name: sluice-linux-${{ matrix.arch }}
           path: |
             dist/*.deb
             dist/*.rpm
@@ -61,14 +69,24 @@ jobs:
         run: go test -count=1 -v -run TestLive ./internal/sysproxy
         env:
           SLUICE_TEST_LIVE_SYSPROXY: "1"
-      - run: make app
+      # GLFW insists on a graphics card, which this virtual machine lacks. For the
+      # test only, let it use the software renderer.
       - name: Launch the app
-        run: ./scripts/smoke-macos.sh
+        run: |
+          cp -R "$(go list -m -f '{{.Dir}}' github.com/go-gl/glfw/v3.4/glfw)" "$RUNNER_TEMP/glfw"
+          chmod -R u+w "$RUNNER_TEMP/glfw"
+          file="$(grep -rl 'ADD_ATTRIB(NSOpenGLPFAAccelerated)' "$RUNNER_TEMP/glfw")"
+          sed -i '' '/ADD_ATTRIB(NSOpenGLPFAAccelerated)/d' "$file"
+          cp go.mod go.sum "$RUNNER_TEMP/"
+          go mod edit -replace="github.com/go-gl/glfw/v3.4/glfw=$RUNNER_TEMP/glfw" "$RUNNER_TEMP/go.mod"
+          GOFLAGS="-modfile=$RUNNER_TEMP/go.mod" make app
+          ./scripts/smoke-macos.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: macos-screenshots
           path: dist/screenshots
+      - run: make app # without the change above
       - run: ditto -c -k --keepParent dist/sluice.app dist/sluice-macos-arm64.zip
       - uses: actions/upload-artifact@v7
         with:

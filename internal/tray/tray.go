@@ -10,6 +10,7 @@ import (
 
 	"fyne.io/systray"
 	"github.com/madrazaldi/sluice/internal/app"
+	"github.com/madrazaldi/sluice/internal/icon"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/rules"
 	"github.com/madrazaldi/sluice/internal/tailnet"
@@ -29,7 +30,7 @@ type menu struct {
 	profile          *systray.MenuItem
 	profiles         []*systray.MenuItem // created as needed, then reused
 
-	icon look
+	icon icon.Look
 }
 
 // Run shows the tray and blocks the main thread until ctx is done. It calls
@@ -69,7 +70,7 @@ func (m *menu) do(c ipc.Command) {
 
 func (m *menu) build(quit func()) {
 	systray.SetTooltip("sluice")
-	m.setIcon(look{})
+	m.setIcon(icon.Look{})
 	m.status = systray.AddMenuItem("Starting…", "")
 	m.status.Disable()
 	m.detail = systray.AddMenuItem("", "")
@@ -145,7 +146,7 @@ func (m *menu) update(s *ipc.State) {
 	check(m.include, s.Mode == rules.Include)
 	check(m.exclude, s.Mode == rules.Exclude)
 
-	m.setIcon(look{open: s.Splitting(), alert: !ok})
+	m.setIcon(icon.Look{Open: s.Splitting(), Alert: !ok})
 }
 
 func show(i *systray.MenuItem, on bool) {
@@ -179,23 +180,23 @@ func (m *menu) showProfiles(s *ipc.State) {
 	}
 }
 
-func (m *menu) setIcon(l look) {
+func (m *menu) setIcon(l icon.Look) {
 	if runtime.GOOS == "darwin" {
-		l.c = black
+		l.Color = icon.Black
 	} else {
 		switch {
-		case l.alert:
-			l.c = amber
-		case l.open:
-			l.c = teal
+		case l.Alert:
+			l.Color = icon.Amber
+		case l.Open:
+			l.Color = icon.Teal
 		default:
-			l.c = gray
+			l.Color = icon.Gray
 		}
 	}
 	if l == m.icon {
 		return
 	}
 	m.icon = l
-	b := l.png(44)
+	b := l.PNG(44)
 	systray.SetTemplateIcon(b, b)
 }

@@ -14,99 +14,125 @@ import (
 	"github.com/madrazaldi/sluice/internal/proxy"
 	"github.com/madrazaldi/sluice/internal/rules"
 
-	shirei "go.hasen.dev/shirei"
-
-	. "go.hasen.dev/shirei"
-	. "go.hasen.dev/shirei/widgets"
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/widget"
 )
 
 type activityPage struct {
-	entries     []proxy.Entry // newest first
-	entriesTime time.Time
-	filter      string // all, normal, exit, failed
-	query       string
-	frozen      bool
+	*view
+	entries []proxy.Entry // newest first
+	shown   []proxy.Entry // those that match
+	filter  string        // all, normal, exit, failed
+	frozen  bool
+	asking  bool // a request is running
+	known   bool // there was an answer
+	gen     int  // counts how often the entries were forgotten
+
+	inspect *toggle
+	search  *entry
+	freeze  *button
+	list    *keyList
+	empty   *text
+	off     *fyne.Container // instead of the rest, without a history
+	on      *fyne.Container
 }
 
-func (v *view) refreshActivity() {
-	if v.frozen || !every(time.Second, &v.entriesTime) {
+func (p *activityPage) build() fyne.CanvasObject {
+	p.filter = "all"
+	p.inspect = newToggle("inspect", "Show all connections", func(on bool) { p.run(ipc.Command{Op: ipc.OpInspect, Enabled: on}) })
+	filter := newSegments("filter", func(f string) { p.filter = f; p.fill() },
+		"all", "All", "normal", "Normal", "exit", "Exit node", "failed", "Failed")
+	p.search = newSearch("activity-search", "Search", func(string) { p.fill() })
+	p.freeze = newButton("freeze", "pause", "Freeze", secondary, func() {
+		p.frozen = !p.frozen
+		p.view.render()
+		p.refresh()
+	})
+	p.list = newList(
+		func() int { return len(p.shown) },
+		func() fyne.CanvasObject { return newEntryRow(p) },
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			r := o.(*entryRow)
+			r.line.Hidden = i == 0
+			r.set(p.shown[i])
+		},
+	)
+	p.list.OnSelected = func(widget.ListItemID) { p.list.UnselectAll() }
+	p.empty = newText("", 13, colMuted, regular, oneLine)
+	tools := row(10, filter.Container, grow(p.search), p.freeze)
+	p.on = col(14,
+		card(0, 0, setting("Show all connections", "By default, only connections that your rules are about come to sluice. "+
+			"This asks programs that follow the system proxy settings to send it all of them, until sluice quits.", p.inspect)),
+		tools, card(6, 6, onTop(center(p.empty), plain(p.list))))
+	p.on.Layout = colLayout{gap: 14, fill: true}
+	p.off = col(0, banner(neutral, "info", "The history is off", "It remembers the latest connections in memory, until sluice quits.",
+		action{"history-on", "Turn on", func() { p.configure(func(s *config.Settings) { s.History = true }) }}))
+	return filling(16, title("Activity"), onTop(p.off, p.on))
+}
+
+func (p *activityPage) render() {
+	p.on.Hidden, p.off.Hidden = !p.s.History, p.s.History
+	p.inspect.set(p.s.Inspect)
+	if p.frozen {
+		p.freeze.set("play", "Continue")
+	} else {
+		p.freeze.set("pause", "Freeze")
+	}
+	p.fill()
+}
+
+// refresh asks for the latest connections.
+func (p *activityPage) refresh() {
+	if p.frozen || p.asking || p.lost != "" || !p.loaded || !p.s.History {
 		return
 	}
+	p.asking = true
+	gen := p.gen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if list, err := v.be.Activity(ctx); err == nil {
-			slices.Reverse(list)
-			shirei.Post(func() {
-				if !v.frozen { // it may have been meanwhile
-					v.entries = list
-				}
-			})
-		}
+		list, err := p.be.Activity(ctx)
+		slices.Reverse(list)
+		p.post(func() {
+			p.asking = false
+			if err != nil || p.frozen || gen != p.gen { // it may have been meanwhile
+				return
+			}
+			if !p.known || !slices.Equal(list, p.entries) {
+				p.entries, p.known = list, true
+				p.fill()
+			}
+		})
 	}()
 }
 
-func (v *view) activity() {
-	if !v.s.History {
-		v.notice(ToneNeutral, IcoInfo, "The history is off",
-			"It remembers the latest connections in memory, until sluice quits.", func() {
-				if action("history-on", "Turn on") {
-					v.configure(func(s *config.Settings) { s.History = true })
-				}
-			})
-		return
-	}
-	v.refreshActivity()
-	v.card(func() {
-		v.toggle("inspect", "Show all connections",
-			"By default, only connections that your rules are about come to sluice. This asks programs that follow the system proxy settings to send it all of them, until sluice quits.",
-			v.s.Inspect, func(on bool) { v.run(ipc.Command{Op: ipc.OpInspect, Enabled: on}) })
-	})
-	v.filter = cmp.Or(v.filter, "all")
-	Container(Attrs(Row, Expand, MaxWidth(v.wide), CrossMid, Gap(10)), func() {
-		NextAccessName("filter")
-		SegmentedControl(&v.filter, func() {
-			SegmentedCell("All", "all")
-			SegmentedCell("Normal", "normal")
-			SegmentedCell("Exit node", "exit")
-			SegmentedCell("Failed", "failed")
-		})
-		attrs := CtrlTextInputAttrs()
-		attrs.Placeholder, attrs.NoAutoFocus, attrs.Clearable, attrs.MinWidth = "Search", true, true, 80
-		Container(Attrs(Grow(1)), func() {
-			NextAccessName("activity-search")
-			TextInputExt(&v.query, attrs)
-		})
-		label := "Freeze"
-		if v.frozen {
-			label = "Continue"
-		}
-		if action("freeze", label) {
-			v.frozen = !v.frozen
-		}
-	})
-	list := v.filtered()
-	if len(list) == 0 {
-		text := "No connections yet."
-		if len(v.entries) > 0 {
-			text = "No connection matches."
-		}
-		Label(text, FontSize(12), MutedText)
-		return
-	}
-	Container(Attrs(UseSurface(SurfacePanel), Viewport, Grow(1), Expand, MaxWidth(v.wide), Corners(8), BorderWidth(1)), func() {
-		VirtualListView("activity", len(list),
-			func(i int) any { return list[i].ID },
-			func(int, float32) float32 { return 46 },
-			func(i int, w float32) { v.entryRow(list[i], w) })
-	})
+// forget drops the connections, as the main process does when the history is
+// switched off.
+func (p *activityPage) forget() {
+	p.entries, p.shown, p.frozen, p.known = nil, nil, false, false
+	p.gen++
 }
 
-func (v *view) filtered() (out []proxy.Entry) {
-	q := strings.ToLower(strings.TrimSpace(v.query))
-	for _, e := range v.entries {
+func (p *activityPage) fill() {
+	p.shown = p.filtered()
+	text := "No connections yet."
+	switch {
+	case len(p.entries) > 0:
+		text = "No connection matches."
+	case !p.known:
+		text = "Loading…"
+	}
+	p.empty.set(text)
+	p.empty.Hidden = len(p.shown) > 0
+	p.list.Refresh()
+}
+
+func (p *activityPage) filtered() (out []proxy.Entry) {
+	q := strings.ToLower(strings.TrimSpace(p.search.Text))
+	for _, e := range p.entries {
 		switch {
-		case v.filter == "normal" && !e.Bypass, v.filter == "exit" && e.Bypass, v.filter == "failed" && e.Error == "":
+		case p.filter == "normal" && !e.Bypass, p.filter == "exit" && e.Bypass, p.filter == "failed" && e.Error == "":
 		case q != "" && !strings.Contains(strings.ToLower(e.Host+"\n"+e.App), q):
 		default:
 			out = append(out, e)
@@ -115,55 +141,92 @@ func (v *view) filtered() (out []proxy.Entry) {
 	return out
 }
 
-func (v *view) entryRow(e proxy.Entry, w float32) {
-	Container(Attrs(Row, Expand, FixHeight(46), CrossMid, Gap(10), Pad2(4, 12)), func() {
-		icon, tone := IcoShield, MutedText
-		if e.Bypass {
-			icon, tone = IcoWifi, ToneText(ToneSuccess)
-		}
-		if e.Error != "" {
-			tone = ToneText(ToneDanger)
-		}
-		Icon(icon, FontSize(14), tone)
-		Container(Attrs(FixWidth(54)), func() { Label(e.Time.Local().Format("15:04:05"), FontSize(11), MutedText) })
-		Container(Attrs(Grow(1), Gap(1), MaxWidth(w-270), Clip), func() {
-			host := e.Host
-			if e.Port != "443" && e.Port != "80" {
-				host = net.JoinHostPort(host, e.Port)
-			}
-			Label(host, MaxLines(1), TextEllipsis())
-			sub := e.Reason
-			if e.App != "" {
-				name, _ := v.appTitle(e.App)
-				sub = name + " · " + sub
-			}
-			style := MutedText
-			if e.Error != "" {
-				sub, style = e.Error, ToneText(ToneDanger)
-			}
-			Label(sub, FontSize(11), style, MaxLines(1), TextEllipsis())
-		})
-		Container(Attrs(FixWidth(84), CrossAlign(AlignEnd)), func() {
-			Label("↓ "+size(e.Down), FontSize(11), MutedText)
-			Label("↑ "+size(e.Up), FontSize(11), MutedText)
-		})
-		NextAccessName("rule-for")
-		NextAccessLabel("Add a rule for " + e.Host)
-		NextButtonType(ButtonGhost)
-		CtrlMenuButton(IcoPlus, "", func() { v.entryMenu(e) })
-	})
+// entryRow shows a connection. The list reuses rows.
+type entryRow struct {
+	widget.BaseWidget
+	p *activityPage
+	e proxy.Entry
+
+	tile      *tile
+	host, sub *text
+	way       *pill
+	down, up  *text
+	sizes     *fyne.Container
+	time      *text
+	add       *button
+	content   *fyne.Container
+	line      *fyne.Container
+}
+
+func newEntryRow(p *activityPage) *entryRow {
+	r := &entryRow{p: p, tile: newTile("globe", 32, neutral), host: newText("", 14, colText, medium, ellipsis),
+		sub: newText("", 12, colMuted, regular, ellipsis), way: newPill("", neutral),
+		down: newText("", 12, colMuted, regular, oneLine), up: newText("", 12, colMuted, regular, oneLine),
+		time: newText("", 12, colMuted, regular, oneLine)}
+	r.add = iconButton("rule-for", "plus", "", ghost, func() { p.entryMenu(r.add, r.e) })
+	r.sizes = fixed(72, 0, col(0, r.down, r.up))
+	r.content = inset(14, 0, row(12, r.tile.Container, grow(col(0, r.host, r.sub)), fixed(68, 0, row(0, grow(caption("")), r.way.Container)),
+		r.sizes, fixed(54, 0, r.time), r.add))
+	r.line = container.New(betweenLayout{}, newBox(colBorder, colNone, 0))
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *entryRow) MinSize() fyne.Size { return fyne.NewSize(200, 52) }
+
+func (r *entryRow) Resize(s fyne.Size) {
+	r.sizes.Hidden = s.Width < 540
+	r.BaseWidget.Resize(s)
+}
+
+func (r *entryRow) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(onTop(r.line, r.content))
+}
+
+func (r *entryRow) set(e proxy.Entry) {
+	r.e = e
+	p := r.p
+	host := e.Host
+	if e.Port != "443" && e.Port != "80" {
+		host = net.JoinHostPort(host, e.Port)
+	}
+	r.host.set(host)
+	sub, c := e.Reason, colMuted
+	if e.App != "" {
+		name, _ := p.appTitle(e.App)
+		sub = name + " · " + sub
+		p.appTile(r.tile, e.App, p.list.Refresh)
+	} else {
+		r.tile.set("globe", neutral)
+	}
+	if e.Error != "" {
+		sub, c = "Failed: "+e.Error, colDanger
+	}
+	r.sub.paint(c)
+	r.sub.set(sub)
+	if e.Bypass {
+		r.way.set("Normal", around)
+	} else {
+		r.way.set("Exit node", through)
+	}
+	r.down.set("↓ " + size(e.Down))
+	r.up.set("↑ " + size(e.Up))
+	r.time.set(e.Time.Local().Format("15:04:05"))
+	r.add.label = "Add a rule for " + e.Host
+	r.content.Refresh()
 }
 
 // entryMenu offers rules for a connection.
-func (v *view) entryMenu(e proxy.Entry) {
+func (p *activityPage) entryMenu(at fyne.CanvasObject, e proxy.Entry) {
+	items := []*fyne.MenuItem{}
 	add := func(label string, r rules.Rule) {
-		if MenuItem(NoIcon, label) {
-			v.add(rules.List{r}, func(err string) {
-				if v.setErr(err); err == "" {
-					ToastMessage("Added " + r.Title())
+		items = append(items, fyne.NewMenuItem(label, func() {
+			p.addRules(rules.List{r}, func(err string) {
+				if p.setErr(err); err == "" {
+					p.toast("Added "+r.Title(), nil)
 				}
 			})
-		}
+		}))
 	}
 	isIP := net.ParseIP(e.Host) != nil
 	sites := []string{e.Host}
@@ -174,13 +237,14 @@ func (v *view) entryMenu(e proxy.Entry) {
 		add("List "+s, rules.Rule{Site: s})
 	}
 	if e.App != "" {
-		name, _ := v.appTitle(e.App)
-		app := cmp.Or(v.find(e.App).Rule, e.App)
+		name, _ := p.appTitle(e.App)
+		app := cmp.Or(p.find(e.App).Rule, e.App)
 		add("List "+e.Host+" in "+name, rules.Rule{Site: e.Host, App: app})
 		add("List the app "+name, rules.Rule{App: app})
 	}
-	MenuSeparator()
+	items = append(items, fyne.NewMenuItemSeparator())
 	add("Never list "+e.Host, rules.Rule{Site: e.Host, Except: true})
+	p.menu(at, items...)
 }
 
 func size(n int64) string {

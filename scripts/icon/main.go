@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/madrazaldi/sluice/internal/tray"
+	"github.com/madrazaldi/sluice/internal/icon"
 )
 
 func main() {
@@ -29,7 +29,7 @@ func main() {
 		}
 	}
 	for name, size := range files {
-		if err := os.WriteFile(name, tray.AppIcon(size), 0o644); err != nil {
+		if err := os.WriteFile(name, icon.App(size), 0o644); err != nil {
 			log.Fatal(err)
 		}
 	}

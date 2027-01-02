@@ -8,17 +8,23 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
+      - run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libgles2-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
       - run: ./scripts/package-linux.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v7
         with:
-          name: linux
+          name: linux-${{ matrix.arch }}
           path: |
             dist/*.deb
             dist/*.rpm

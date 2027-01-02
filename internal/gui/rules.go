@@ -1,549 +1,666 @@
 package gui
 
 import (
-	"cmp"
-	"context"
 	"fmt"
-	"path"
+	"runtime"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/madrazaldi/sluice/internal/apps"
 	"github.com/madrazaldi/sluice/internal/config"
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/presets"
 	"github.com/madrazaldi/sluice/internal/rules"
 
-	shirei "go.hasen.dev/shirei"
-
-	. "go.hasen.dev/shirei"
-	. "go.hasen.dev/shirei/widgets"
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 )
 
 type rulesPage struct {
-	mode rules.Mode // bound to the control
+	*view
+
 	// switching is set while a mode change is pending. Edits wait for it, or
 	// they would end up in the list of the other mode.
-	switching   bool
-	confirmMode bool // asking whether to switch to an empty list
+	switching bool
+	modes     map[rules.Mode]*modeCard
 
-	entry, entryErr string // text being entered
-	search          string
+	entry  *field
+	add    *button
+	app    *button
+	preset *button
+	more   *button
 
-	editing *rules.Rule // the rule being edited, as it was
-	edited  rules.Rule
-	editErr string
+	tools  *fyne.Container
+	count  *text
+	search *entry
+	list   *keyList
+	items  []ruleItem
+	tall   map[int]float32 // the heights that were set, by position
+	empty  *fyne.Container
+	none   *text
 
-	hints map[string]string // by rule, for the current state
-
-	pasting       bool
-	paste         string
-	pasteErr      string
-	confirmImport bool
-	importing     []config.Profile
-
-	apps     ipc.Apps
-	appsTime time.Time
-	known    map[string]apps.App // installed programs by rule
-	icons    map[string]ImageId  // by file; 0 while loading, or without one
+	// What the rows show. Each fill makes those outdated that it does not use.
+	fills   int
+	of      rules.List
+	mode    rules.Mode
+	profile string
+	hints   map[string]string // by rule, for hinted
 }
 
-// refreshApps keeps the list of programs current while it is on screen.
-func (v *view) refreshApps() {
-	if !every(15*time.Second, &v.appsTime) {
+// ruleItem is a row of the list: a rule, or the head of a group.
+type ruleItem struct {
+	rule  rules.Rule
+	group rules.List // all rules of the group, also those that the search hides
+}
+
+type modeCard struct {
+	*option
+	radio *fyne.Container
+	dot   *box
+	ring  *box
+	tone  tone
+	text  *text
+}
+
+func (p *rulesPage) build() fyne.CanvasObject {
+	p.modes = map[rules.Mode]*modeCard{}
+	modes := row(12, grow(p.modeCard(rules.Exclude, "Exclude", "Everything except your list uses the exit node.", around)),
+		grow(p.modeCard(rules.Include, "Include", "", through)))
+	modes.Layout = rowLayout{gap: 12, stretch: true}
+
+	p.entry = newField("entry", "example.com or @firefox")
+	p.entry.in.OnSubmitted = func(string) { p.submit() }
+	p.entry.changed = p.buttons
+	p.add = newButton("add", "plus", "Add", primary, p.submit)
+	p.app = newButton("apps", "app-window", "App", secondary, p.addApp)
+	p.preset = newButton("presets", "blocks", "Service", secondary, p.addPreset)
+	p.more = newButton("more", "ellipsis", "", secondary, p.moreMenu)
+	p.more.label = "More"
+	adder := row(8, grow(p.entry.Container), p.add, p.app, p.preset, p.more)
+	adder.Layout = rowLayout{gap: 8, top: true}
+
+	p.count = newText("", 13, colMuted, medium, oneLine)
+	p.search = newSearch("search", "Search rules", func(string) { p.fill() })
+	p.tools = row(12, grow(p.count), fixed(230, 0, p.search))
+
+	p.list = newList(
+		func() int { return len(p.items) },
+		func() fyne.CanvasObject { return newRuleRow(p) },
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			r := o.(*ruleRow)
+			r.line.Hidden = i == 0
+			r.set(p.items[i])
+		},
+	)
+	p.list.OnSelected = func(i widget.ListItemID) {
+		p.list.UnselectAll()
+		if it := p.items[i]; it.group == nil {
+			p.edit(it.rule)
+		}
+	}
+	p.none = newText("No rule matches the search.", 13, colMuted, regular, oneLine)
+	p.empty = center(fixed(360, 0, col(8,
+		center(newTile("list", 48, neutral).Container),
+		center(newText("Nothing listed yet", 15, colText, semibold, oneLine)),
+		center(newText("Add a site, an app, or all sites of a service above.", 13, colMuted, regular, oneLine)))))
+	return filling(16, title("Rules"), modes,
+		col(6, adder, caption("Sites include their subdomains, and IP ranges work too. \"example.com @firefox\" is for one app, \"!\" makes an exception.")),
+		p.tools, card(6, 6, onTop(p.empty, center(p.none), plain(p.list))))
+}
+
+func (p *rulesPage) modeCard(m rules.Mode, name, detail string, t tone) *option {
+	c := &modeCard{dot: newBox(t.fg, colNone, 5), ring: newBox(colCard, colFaint, 9), tone: t, text: caption(detail)}
+	c.radio = onTop(c.ring, fixed(18, 18, center(fixed(10, 10, c.dot))))
+	l := row(12, c.radio, grow(col(2, newText(name, 14, colText, semibold, ellipsis), c.text)))
+	l.Layout = rowLayout{gap: 12, top: true}
+	c.option = newOption("mode-"+string(m), name, 11, inset(15, 13, l), func() { p.choose(m) })
+	c.style = func(o *option) (fyne.ThemeColorName, fyne.ThemeColorName) {
+		switch {
+		case o.selected:
+			return t.bg, t.fg
+		case o.hovered:
+			return colCard, colFaint
+		}
+		return colCard, colBorder
+	}
+	p.modes[m] = c
+	return c.option
+}
+
+func (p *rulesPage) render() {
+	for m, c := range p.modes {
+		on := m == p.s.Mode
+		c.choose(on)
+		c.dot.Hidden = !on
+		if on {
+			c.ring.paint(colCard, c.tone.fg, 2)
+		} else {
+			c.ring.paint(colCard, colFaint, 1.5)
+		}
+	}
+	p.modes[rules.Include].text.set(includes(&p.s))
+	p.buttons()
+	p.fill()
+}
+
+func (p *rulesPage) buttons() {
+	p.add.setOff(p.switching || p.entry.value() == "")
+	p.app.setOff(p.switching)
+	p.preset.setOff(p.switching)
+	p.more.setOff(p.switching)
+}
+
+// choose asks before it switches to an empty list.
+func (p *rulesPage) choose(m rules.Mode) {
+	if m == p.s.Mode || p.switching {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if a, err := v.be.Apps(ctx); err == nil {
-			shirei.Post(func() { v.setApps(a) })
-		}
-	}()
-}
-
-func (v *view) setApps(a ipc.Apps) {
-	v.apps = a
-	clear(v.known)
-}
-
-// find returns the installed program that an app rule stands for.
-func (v *view) find(rule string) apps.App {
-	a, ok := v.known[rule]
-	if !ok {
-		a, _ = apps.Find(v.apps.Installed, rule)
-		v.known[rule] = a
+	if m == rules.Include && !slices.ContainsFunc(p.s.Include, func(r rules.Rule) bool { return !r.Off }) {
+		p.confirm("Switch to Include mode?",
+			"Its list is empty. Until you add something, nothing that follows the system proxy settings uses the exit node.",
+			"Switch", primary, func() { p.switchMode(m) }).list = true
+		return
 	}
-	return a
+	p.switchMode(m)
 }
 
-// appIcon shows a program's own icon, or a generic one.
-func (v *view) appIcon(rule string) {
-	if file := v.find(rule).Icon; file != "" {
-		id, ok := v.icons[file]
-		if !ok {
-			v.icons[file] = 0
-			go func() {
-				if img, err := apps.LoadIcon(file); err == nil {
-					id := UseImage("app:"+file, img)
-					shirei.Post(func() { v.icons[file] = id })
-				}
-			}()
-		}
-		if id != 0 {
-			ImageView(id, Vec2{18, 18})
-			return
-		}
-	}
-	Container(Attrs(FixSize(18, 18), Center), func() { Icon(IcoAppWindow, FontSize(14), MutedText) })
-}
-
-// appTitle splits an app rule into a name and the path that explains it.
-func (v *view) appTitle(rule string) (string, string) {
-	name := v.find(rule).Name
-	if !strings.HasPrefix(rule, "/") {
-		return cmp.Or(name, rule), "any program called " + rule
-	}
-	return cmp.Or(name, strings.TrimSuffix(path.Base(rule), ".app")), rule
-}
-
-func (v *view) rules() {
-	v.refreshApps()
-	v.modePicker()
-	v.adder()
-	if v.pasting {
-		v.paster()
-	}
-	v.ruleTable()
-}
-
-func (v *view) modePicker() {
-	Container(Attrs(Gap(8), Expand, MaxWidth(v.wide)), func() {
-		attrs := DefaultSegmentedControlAttrs()
-		attrs.Expand = true
-		attrs.Disabled = v.switching
-		NextAccessName("mode")
-		if SegmentedControlExt(&v.mode, attrs, func() {
-			SegmentedCell("Exclude", rules.Exclude)
-			SegmentedCell("Include", rules.Include)
-		}) && v.mode != v.s.Mode {
-			if v.mode == rules.Include && !slices.ContainsFunc(v.s.Include, func(r rules.Rule) bool { return !r.Off }) {
-				v.confirmMode, v.mode = true, v.s.Mode
-			} else {
-				v.switchMode(v.mode)
-			}
-		}
-		text := "Only what is listed uses the exit node, plus apps that ignore the system proxy settings."
-		if v.mode == rules.Exclude {
-			text = "Everything uses the exit node, except what is listed."
-		}
-		Label(text, FontSize(12), MutedText)
-	})
-	if confirm(&v.confirmMode, "Switch to Include mode?",
-		"Its list is empty. Until you add something, nothing that follows the system proxy settings uses the exit node.", "Switch") {
-		v.switchMode(rules.Include)
-	}
-}
-
-func (v *view) switchMode(m rules.Mode) {
-	v.entry, v.entryErr, v.editing = "", "", nil
+func (p *rulesPage) switchMode(m rules.Mode) {
+	p.entry.in.SetText("")
+	p.listChanged()
 	// The rules shown are still those of the previous mode until the reply.
-	v.switching, v.mode = true, m
-	v.do(ipc.Command{Op: ipc.OpMode, Mode: m}, func(err string) {
-		v.switching, v.mode = false, v.s.Mode
-		v.setErr(err)
+	p.switching = true
+	p.buttons()
+	p.fill()
+	p.do(ipc.Command{Op: ipc.OpMode, Mode: m}, func(err string) {
+		p.switching = false
+		p.setErr(err)
+		p.view.render()
 	})
 }
 
-// add submits rules. done gets the error text, or "".
-func (v *view) add(list rules.List, done func(string)) {
+// addRules submits rules. done gets the error text, or "".
+func (v *view) addRules(list rules.List, done func(string)) {
 	v.do(ipc.Command{Op: ipc.OpAdd, Mode: v.s.Mode, Rules: list}, done)
 }
 
-func (v *view) submitEntry() {
-	r, err := rules.ParseRule(v.entry)
-	if err != nil {
-		v.entryErr = err.Error()
+func (p *rulesPage) submit() {
+	if p.switching || p.entry.value() == "" {
 		return
 	}
-	v.add(rules.List{r}, func(err string) {
-		if v.entryErr = err; err == "" {
-			v.entry = ""
+	sent := p.entry.in.Text
+	r, err := rules.ParseRule(sent)
+	if err != nil {
+		p.entry.fail(err.Error())
+		p.view.render()
+		return
+	}
+	p.addRules(rules.List{r}, func(err string) { p.answered(p.entry, sent, "", err) })
+}
+
+func (p *rulesPage) addApp() {
+	list := p.s.List()
+	p.pickApp("Add an app", true, func(r string) bool { return list.Index(rules.Rule{App: r}) >= 0 }, func(rule string) {
+		if !p.switching {
+			p.addRules(rules.List{{App: rule}}, p.setErr)
 		}
+	}).list = true
+}
+
+func (p *rulesPage) addPreset() {
+	have := p.s.List().Groups()
+	list := []choice{}
+	for _, s := range presets.All {
+		c := choice{value: s.Name, title: s.Name, sub: fmt.Sprintf("%s · %d sites", s.Category, len(s.Sites)), icon: "globe"}
+		if len(s.Sites) == 1 {
+			c.sub = s.Category + " · 1 site"
+		}
+		if slices.ContainsFunc(have, func(g string) bool { return strings.EqualFold(g, s.Name) }) {
+			c.badge = "Added"
+		}
+		list = append(list, c)
+	}
+	p.pick("Add a service", "Search services", func() []choice { return list }, func() string { return "" }, func(name string) {
+		if !p.switching {
+			p.run(ipc.Command{Op: ipc.OpPreset, Mode: p.s.Mode, Name: name})
+		}
+	}).list = true
+}
+
+func (p *rulesPage) moreMenu() {
+	paste := fyne.NewMenuItem("Paste or import…", p.paste)
+	paste.Icon = glyph{"clipboard-paste", colMuted}
+	backup := fyne.NewMenuItem("Copy all rules for a backup", func() {
+		fyne.CurrentApp().Clipboard().SetContent(string(p.s.Export()))
+		p.toast("Copied the rules of all profiles", nil)
 	})
+	backup.Icon = glyph{"copy", colMuted}
+	p.menu(p.more, paste, backup)
 }
 
-// adder has all the ways to add rules.
-func (v *view) adder() {
-	Container(Attrs(Gap(8), Expand, MaxWidth(v.wide)), func() {
-		v.split(func() {
-			enter := input("entry", "example.com, 203.0.113.0/24 or @firefox", v.entryErr, &v.entry)
-			NextAccessName("add")
-			empty := strings.TrimSpace(v.entry) == ""
-			NextButtonDisabled(v.switching || empty)
-			if Button(IcoPlus, "Add") || (enter && !empty && !v.switching) {
-				v.submitEntry()
-			}
-		}, func() {
-			v.appPicker()
-			NextAccessName("more")
-			NextButtonDisabled(v.switching)
-			MenuButton(NoIcon, "More", v.moreMenu)
-		})
-		Label("A site includes its subdomains. \"example.com @firefox\" is a site in one app; \"!\" in front makes an exception.", FontSize(11), MutedText)
-	})
-	// Only macOS reports dropped files.
-	var dropped rules.List
-	for _, f := range GetFrameInput().DroppedFiles {
-		dropped = append(dropped, rules.Rule{App: f})
+// dropped adds apps that are dropped on the window. Only on macOS, the files of
+// apps are also what their rules name.
+func (p *rulesPage) dropped(_ fyne.Position, files []fyne.URI) {
+	if runtime.GOOS != "darwin" || p.lost != "" || p.open != page(p) || p.switching {
+		return
 	}
-	if len(dropped) > 0 && !v.switching {
-		v.add(dropped, v.setErr)
+	list := rules.List{}
+	for _, f := range files {
+		list = append(list, rules.Rule{App: f.Path()})
 	}
+	p.addRules(list, p.setErr)
 }
 
-func (v *view) appPicker() {
-	list := v.s.List()
-	seen := map[string]bool{}
-	options := []SelectOption[string]{}
-	option := func(rule, label string) {
-		if rule != "" && !seen[rule] && list.Index(rules.Rule{App: rule}) < 0 {
-			seen[rule] = true
-			options = append(options, SelectOption[string]{Value: rule, Label: label})
+// paste adds many rules at once.
+func (p *rulesPage) paste() {
+	in := newEntry("paste", "example.com\nexample.org\n…")
+	in.MultiLine, in.Wrapping = true, fyne.TextWrapBreak
+	in.SetMinRowsVisible(8)
+	var d *dialog
+	var add *button
+	done := func(err string) {
+		lock(false, in, add)
+		if err == "" {
+			d.close()
+			return
 		}
+		p.failed(d, err)
 	}
-	for _, r := range v.apps.Running {
-		// Prefer the installed app's own rule, which covers all of its programs.
-		a := v.find(r)
-		title, _ := v.appTitle(r)
-		option(cmp.Or(a.Rule, r), title+" · running")
-	}
-	for _, a := range v.apps.Installed {
-		option(a.Rule, a.Name)
-	}
-	picked := ""
-	NextAccessName("apps")
-	if SelectExt(&picked, options, SelectAttrs{
-		Placeholder: "Add an app…", MinWidth: 130, Filterable: true, FilterHint: "Search apps", Disabled: v.switching || len(options) == 0,
-	}) && picked != "" {
-		v.add(rules.List{{App: picked}}, v.setErr)
-	}
-}
-
-func (v *view) moreMenu() {
-	category := ""
-	for i, p := range presets.All {
-		if p.Category == category {
-			continue
-		}
-		category = p.Category
-		SubMenu(category, func() {
-			for _, p := range presets.All[i:] {
-				if p.Category == category {
-					if MenuItem(NoIcon, p.Name) {
-						v.run(ipc.Command{Op: ipc.OpPreset, Mode: v.s.Mode, Name: p.Name})
+	add = newButton("paste-add", "", "Add", primary, func() {
+		profiles, list, err := config.ParseImport(in.Text)
+		switch {
+		case err != nil:
+			done(err.Error())
+		case profiles != nil:
+			p.confirmImport(profiles, func() {
+				lock(true, in, add)
+				d.list = false // the import may change the list, and that is fine
+				p.do(ipc.Command{Op: ipc.OpImport, Profiles: profiles}, func(err string) {
+					d.list = true
+					if done(err); err == "" {
+						what := "1 profile"
+						if len(profiles) > 1 {
+							what = fmt.Sprintf("%d profiles", len(profiles))
+						}
+						p.toast("Imported "+what, nil)
 					}
-				}
-			}
-		})
-	}
-	MenuSeparator()
-	if MenuItem(IcoClipboardPaste, "Paste or import…") {
-		v.pasting, v.paste, v.pasteErr = true, "", ""
-	}
-	if MenuItem(IcoCopy, "Copy all rules for a backup") {
-		RequestTextCopy(string(v.s.Export()))
-		ToastMessage("The rules of all profiles are in the clipboard. Keep them in a file.")
-	}
-}
-
-// paster adds many rules at once.
-func (v *view) paster() {
-	v.section("Paste or import", "Sites separated by spaces, commas or lines, or a backup of your rules.", func() {
-		Container(Attrs(Pad(12), Gap(10), Expand), func() {
-			attrs := DefaultMultilineTextInputAttrs()
-			attrs.Rows, attrs.Error = 6, v.pasteErr
-			NextAccessName("paste")
-			TextInputExt(&v.paste, attrs)
-			Container(Attrs(Row, Gap(8)), func() {
-				NextButtonType(ButtonPrimary)
-				NextButtonDisabled(v.switching || strings.TrimSpace(v.paste) == "")
-				NextAccessName("paste-add")
-				if Button(NoIcon, "Add") {
-					v.submitPaste()
-				}
-				NextAccessName("paste-cancel")
-				if Button(NoIcon, "Cancel") {
-					v.pasting = false
-				}
+				})
 			})
-		})
+		case !p.switching:
+			lock(true, in, add)
+			p.addRules(list, done)
+		}
 	})
+	d = p.openDialog("Paste or import", 520, false, col(12,
+		caption("Sites separated by spaces, commas or lines, or a backup of your rules."), in),
+		buttons(add, newButton("paste-cancel", "", "Cancel", secondary, func() { d.close() })))
+	add.setOff(true)
+	in.OnChanged = func(s string) {
+		add.setOff(strings.TrimSpace(s) == "")
+		d.clear()
+	}
+	d.list = true
+	p.win.Canvas().Focus(in)
+}
+
+func (p *rulesPage) confirmImport(list []config.Profile, do func()) {
 	names := []string{}
-	for _, p := range v.importing {
-		names = append(names, p.Title())
+	for _, f := range list {
+		names = append(names, f.Title())
 	}
-	if confirm(&v.confirmImport, "Import these profiles?",
-		strings.Join(names, ", ")+"\n\nProfiles of yours with the same names are replaced.", "Import") {
-		v.do(ipc.Command{Op: ipc.OpImport, Profiles: v.importing}, v.pasted)
-	}
+	p.confirm("Import these profiles?", strings.Join(names, ", ")+"\n\nProfiles of yours with the same names are replaced.",
+		"Import", primary, do)
 }
 
-func (v *view) pasted(err string) {
-	if v.pasteErr = err; err == "" {
-		v.pasting = false
+// fill puts the rules that match the search into the list.
+func (p *rulesPage) fill() {
+	list := p.s.List()
+	if !slices.Equal(list, p.of) {
+		p.of, p.hints = list, nil
 	}
-}
-
-func (v *view) submitPaste() {
-	profiles, list, err := config.ParseImport(v.paste)
-	switch {
-	case err != nil:
-		v.pasteErr = err.Error()
-	case profiles != nil:
-		v.importing, v.confirmImport = profiles, true
-	default:
-		v.add(list, v.pasted)
-	}
-}
-
-func (v *view) ruleTable() {
-	list := v.s.List()
-	q := strings.ToLower(strings.TrimSpace(v.search))
+	p.mode, p.profile = p.s.Mode, p.s.Title()
+	q := strings.ToLower(strings.TrimSpace(p.search.Text))
 	match := func(r rules.Rule) bool {
 		name := ""
 		if r.App != "" {
-			name, _ = v.appTitle(r.App)
+			name, _ = p.appTitle(r.App)
 		}
 		return q == "" || strings.Contains(strings.ToLower(strings.Join([]string{r.Site, r.App, name, r.Note, r.Group}, "\n")), q)
 	}
+	p.items = nil
 	off := 0
 	for _, r := range list {
 		if r.Off {
 			off++
 		}
-	}
-	Container(Attrs(Gap(8), Expand, MaxWidth(v.wide)), func() {
-		if len(list) > 0 {
-			Container(Attrs(Row, Expand, CrossMid, Gap(12)), func() {
-				count := fmt.Sprintf("%d rules", len(list))
-				if len(list) == 1 {
-					count = "1 rule"
-				}
-				if off > 0 {
-					count += fmt.Sprintf(", %d off", off)
-				}
-				Container(Attrs(Grow(1)), func() { Label(count, FontSize(12), MutedText) })
-				attrs := CtrlTextInputAttrs()
-				attrs.Placeholder, attrs.NoAutoFocus, attrs.Clearable, attrs.FixedWidth, attrs.MinWidth = "Search", true, true, true, 200
-				NextAccessName("search")
-				TextInputExt(&v.search, attrs)
-			})
+		if r.Group == "" && match(r) {
+			p.items = append(p.items, ruleItem{rule: r})
 		}
-		v.card(func() {
-			shown := 0
-			row := func(r rules.Rule) {
-				if shown++; shown > 1 {
-					HDivider()
-				}
-				ContainerWithKey("rule "+r.String(), Attrs(Expand), func() {
-					if v.editing != nil && v.editing.Same(r) {
-						v.ruleEditor()
-					} else {
-						v.ruleRow(list, r)
-					}
-				})
+	}
+	for _, g := range list.Groups() {
+		all, members := rules.List{}, []ruleItem{}
+		for _, r := range list {
+			if !strings.EqualFold(r.Group, g) {
+				continue
 			}
-			for _, r := range list {
-				if r.Group == "" && match(r) {
-					row(r)
-				}
+			if all = append(all, r); match(r) {
+				members = append(members, ruleItem{rule: r})
 			}
-			for _, g := range list.Groups() {
-				var all, members rules.List // the search only hides rules
-				for _, r := range list {
-					if !strings.EqualFold(r.Group, g) {
-						continue
-					}
-					if all = append(all, r); match(r) {
-						members = append(members, r)
-					}
-				}
-				if len(members) == 0 {
-					continue
-				}
-				if shown++; shown > 1 {
-					HDivider()
-				}
-				v.groupRow(g, all)
-				for _, r := range members {
-					row(r)
-				}
+		}
+		if len(members) > 0 {
+			p.items = append(append(p.items, ruleItem{rule: rules.Rule{Group: g}, group: all}), members...)
+		}
+	}
+	count := ruleCount(len(list))
+	if off > 0 {
+		count += fmt.Sprintf(", %d off", off)
+	}
+	p.count.set(count)
+	p.tools.Hidden = len(list) == 0
+	p.empty.Hidden = len(list) > 0
+	p.none.Hidden = len(list) == 0 || len(p.items) > 0
+	// Fyne refreshes the list for each height that changes.
+	for i, it := range p.items {
+		h, set := p.tall[i]
+		if !set {
+			h = ruleHeight
+		}
+		if now := p.height(it); now != h {
+			if p.tall == nil {
+				p.tall = map[int]float32{}
 			}
-			if shown == 0 {
-				text := "Nothing listed yet. Add a site or an app above, or a ready-made group from the More menu."
-				if len(list) > 0 {
-					text = "No rule matches the search."
-				}
-				Container(Attrs(Pad(14), MaxWidth(v.wide)), func() { Label(text, FontSize(12), MutedText) })
-			}
-		})
-	})
+			p.tall[i] = now
+			p.list.SetItemHeight(i, now)
+		}
+	}
+	p.fills++ // after the refreshes above, which also use rows that end up off screen
+	p.list.Refresh()
+	c := p.win.Canvas()
+	if f, ok := c.Focused().(interface{ gone() bool }); ok && f.gone() {
+		c.Unfocus()
+	}
 }
 
-func (v *view) groupRow(name string, members rules.List) {
-	on := slices.ContainsFunc(members, func(r rules.Rule) bool { return !r.Off })
-	ContainerWithKey("group "+name, Attrs(Row, Expand, CrossMid, Gap(10), Pad2(6, 12), UseSurface(SurfaceSubtle)), func() {
-		now := on
-		NextAccessName("group-" + strings.ToLower(name))
-		NextAccessLabel("Use the group " + name)
-		ToggleSwitchExt(&now, ToggleSwitchAttrs{Height: 16, Disabled: v.switching})
-		if now != on {
-			v.run(ipc.Command{Op: ipc.OpGroup, Mode: v.s.Mode, Name: name, Enabled: now})
+func ruleCount(n int) string {
+	if n == 1 {
+		return "1 rule"
+	}
+	return fmt.Sprintf("%d rules", n)
+}
+
+func (p *rulesPage) height(it ruleItem) float32 {
+	switch {
+	case it.group != nil:
+		return 42
+	case p.hint(it.rule) != "":
+		return 70
+	}
+	return ruleHeight
+}
+
+// hint is List.Hint for the current list, which takes too long for every frame.
+func (p *rulesPage) hint(r rules.Rule) string {
+	if r.Off {
+		return ""
+	}
+	h, ok := p.hints[r.String()]
+	if !ok {
+		if p.hints == nil {
+			p.hints = map[string]string{}
 		}
-		Container(Attrs(Grow(1)), func() { Label(name, FontSize(12), FontWeight(WeightSemibold)) })
-		Label(fmt.Sprint(len(members)), FontSize(11), MutedText)
-		if iconAction("remove-group-"+strings.ToLower(name), "Remove the group "+name, IcoTrash2) && !v.switching {
-			v.remove(members, ipc.Command{Op: ipc.OpRemoveGroup, Mode: v.s.Mode, Name: name})
-		}
+		h = p.of.Hint(r)
+		p.hints[r.String()] = h
+	}
+	return h
+}
+
+const ruleHeight = 52 // without a hint
+
+// ruleRow shows a rule or the head of a group. The list reuses rows.
+type ruleRow struct {
+	widget.BaseWidget
+	p  *rulesPage
+	it ruleItem
+	// fills is the fill that it is from.
+	fills int
+
+	line             *fyne.Container // to the row above
+	rule             *fyne.Container
+	tile             *tile
+	title, sub, hint *text
+	except           *pill
+	edit, remove     *button
+	on               *toggle
+
+	head      *fyne.Container
+	name      *text
+	size      *text
+	removeAll *button
+	allOn     *toggle
+}
+
+func newRuleRow(p *rulesPage) *ruleRow {
+	r := &ruleRow{p: p}
+	r.tile = newTile("globe", 32, neutral)
+	r.title = newText("", 14, colText, medium, ellipsis)
+	r.sub = newText("", 12, colMuted, regular, ellipsis)
+	r.hint = newText("", 12, colWarn, regular, ellipsis)
+	r.except = newPill("Exception", warning)
+	r.edit = iconButton("", "pencil", "", ghost, func() { r.act(func() { p.edit(r.it.rule) }) })
+	r.remove = iconButton("", "trash-2", "", ghostDanger, func() {
+		r.act(func() {
+			p.remove(rules.List{r.it.rule}, ipc.Command{Op: ipc.OpRemove, Mode: p.s.Mode, Rules: rules.List{r.it.rule}})
+		})
 	})
+	r.on = newToggle("", "", func(on bool) {
+		old, next := r.it.rule, r.it.rule
+		next.Off = !on
+		r.act(func() { p.run(ipc.Command{Op: ipc.OpEdit, Mode: p.s.Mode, Old: &old, Rules: rules.List{next}}) })
+	})
+	r.on.scale = .85
+	r.rule = inset(14, 0, row(12, r.tile.Container, grow(col(0, r.title, r.sub, r.hint)), r.except.Container,
+		row(2, r.edit, r.remove), r.on))
+
+	r.name = newText("", 13, colText, semibold, ellipsis)
+	r.size = newText("", 12, colMuted, regular, oneLine)
+	r.removeAll = iconButton("", "trash-2", "", ghostDanger, func() {
+		r.act(func() {
+			p.remove(r.it.group, ipc.Command{Op: ipc.OpRemoveGroup, Mode: p.s.Mode, Name: r.it.rule.Group})
+		})
+	})
+	r.allOn = newToggle("", "", func(on bool) {
+		r.act(func() { p.run(ipc.Command{Op: ipc.OpGroup, Mode: p.s.Mode, Name: r.it.rule.Group, Enabled: on}) })
+	})
+	r.allOn.scale = .85
+	r.head = onTop(newBox(colNeutral, colNone, 8), inset(14, 0, row(12, grow(r.name), r.size, r.removeAll, r.allOn)))
+	outdated := func() bool { return !r.current() }
+	for _, b := range []*button{r.edit, r.remove, r.removeAll} {
+		b.outdated = outdated
+	}
+	r.on.outdated, r.allOn.outdated = outdated, outdated
+	r.line = container.New(betweenLayout{}, newBox(colBorder, colNone, 0))
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *ruleRow) MinSize() fyne.Size { return fyne.NewSize(200, ruleHeight) }
+
+// current reports whether the row can act on what it shows. A row that is no
+// longer on screen can still have the focus, and show a rule of another list, or
+// a group that has changed.
+func (r *ruleRow) current() bool {
+	p := r.p
+	return !p.switching && r.fills == p.fills && p.mode == p.s.Mode && p.profile == p.s.Title() && slices.Equal(p.of, p.s.List())
+}
+
+func (r *ruleRow) unfocus() {
+	c := r.p.win.Canvas()
+	switch c.Focused() {
+	case r.edit, r.remove, r.on, r.removeAll, r.allOn:
+		c.Unfocus()
+	}
+}
+
+// act runs do, unless the row is outdated.
+func (r *ruleRow) act(do func()) {
+	if r.current() {
+		do()
+	} else {
+		r.p.view.render() // also turns the switch back
+	}
+}
+
+func (r *ruleRow) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(onTop(r.line, r.rule, r.head))
+}
+
+func (r *ruleRow) set(it ruleItem) {
+	reused := !r.it.rule.Same(it.rule) || r.it.rule.Group != it.rule.Group
+	if reused {
+		r.unfocus() // or the next key would be for another rule
+	}
+	r.it, r.fills = it, r.p.fills
+	p, x := r.p, it.rule
+	sync := func(t *toggle, on bool) {
+		t.setOff(p.switching)
+		if reused {
+			t.jump(on)
+		} else {
+			t.set(on)
+		}
+	}
+	r.rule.Hidden, r.head.Hidden = it.group != nil, it.group == nil
+	if it.group != nil {
+		id := strings.ToLower(x.Group)
+		r.name.set(x.Group)
+		r.size.set(ruleCount(len(it.group)))
+		r.removeAll.name, r.removeAll.label = "remove-group-"+id, "Remove the group "+x.Group
+		r.allOn.name, r.allOn.label = "group-"+id, "Use the group "+x.Group
+		sync(r.allOn, slices.ContainsFunc(it.group, func(r rules.Rule) bool { return !r.Off }))
+		r.head.Refresh()
+		return
+	}
+	head, sub := "", ""
+	switch {
+	case x.Site == "":
+		head, sub = p.appTitle(x.App)
+	case strings.HasPrefix(x.Site, "*."):
+		head, sub = x.Site, "Subdomains only"
+	case strings.HasPrefix(x.Site, "="):
+		head, sub = x.Site[1:], "Exactly this name"
+	default:
+		head = x.Site
+	}
+	if x.App != "" {
+		p.appTile(r.tile, x.App, p.list.Refresh)
+		if x.Site != "" {
+			app, _ := p.appTitle(x.App)
+			head += " in " + app
+		}
+	} else if _, ip := rules.Network(x.Site); ip {
+		r.tile.set("network", neutral)
+	} else {
+		r.tile.set("globe", neutral)
+	}
+	if x.Note != "" {
+		sub = strings.TrimPrefix(sub+" · "+x.Note, " · ")
+	}
+	r.title.set(head)
+	c := theme.ColorNameForeground
+	if x.Off {
+		c = colMuted
+	}
+	r.title.paint(c)
+	r.sub.set(sub)
+	r.hint.set(p.hint(x))
+	r.except.Hidden = !x.Except
+	id := x.String()
+	r.edit.name, r.edit.label = "edit-"+id, "Edit "+head
+	r.remove.name, r.remove.label = "remove-"+id, "Remove "+head
+	r.on.name, r.on.label = "use-"+id, "Use "+head
+	sync(r.on, !x.Off)
+	r.rule.Refresh()
 }
 
 // remove runs cmd, which removes list, and offers to undo it.
-func (v *view) remove(list rules.List, cmd ipc.Command) {
-	profile := v.s.Config.Profile.Name
-	v.do(cmd, func(err string) {
-		if v.setErr(err); err != "" {
+func (p *rulesPage) remove(list rules.List, cmd ipc.Command) {
+	if p.switching {
+		return
+	}
+	profile := p.s.Config.Profile.Name
+	p.do(cmd, func(err string) {
+		if p.setErr(err); err != "" {
 			return
 		}
 		what := list[0].Title()
 		if len(list) > 1 {
 			what = fmt.Sprintf("%d rules", len(list))
 		}
-		var id ToastId
-		id = ToastExt(ToastAttrs{Duration: 8 * time.Second, Content: func() {
-			Container(Attrs(Row, CrossMid, Gap(12)), func() {
-				Container(Attrs(MaxWidth(200)), func() { Label("Removed "+what, FontSize(12)) })
-				if action("undo", "Undo") {
-					DismissToast(id)
-					if now := v.s.Config.Profile.Name; now != profile {
-						v.setErr("Cannot undo: the rules were removed from another profile.")
-						return
-					}
-					v.do(ipc.Command{Op: ipc.OpAdd, Mode: cmd.Mode, Rules: list}, v.setErr)
-				}
-			})
-		}})
-	})
-}
-
-func (v *view) ruleRow(list rules.List, r rules.Rule) {
-	Container(Attrs(Row, Expand, CrossMid, Gap(10), Pad2(7, 12)), func() {
-		on := !r.Off
-		NextAccessName("use-" + r.String())
-		NextAccessLabel("Use " + r.Title())
-		CheckBoxExt(&on, "", CheckBoxAttrs{Disabled: v.switching})
-		if on == r.Off {
-			next := r
-			next.Off = !on
-			v.run(ipc.Command{Op: ipc.OpEdit, Mode: v.s.Mode, Old: &r, Rules: rules.List{next}})
-		}
-		title, sub := "", ""
-		if r.Site != "" {
-			if r.App == "" {
-				Container(Attrs(FixSize(18, 18), Center), func() { Icon(IcoGlobe, FontSize(14), MutedText) })
-			} else {
-				v.appIcon(r.App)
+		p.toast("Removed "+what, func() {
+			if p.s.Config.Profile.Name != profile {
+				p.setErr("Cannot undo: the rules were removed from another profile.")
+				return
 			}
-			switch title = r.Site; {
-			case strings.HasPrefix(r.Site, "*."):
-				sub = "subdomains only"
-			case strings.HasPrefix(r.Site, "="):
-				title, sub = r.Site[1:], "exactly this name"
-			}
-			if r.App != "" {
-				app, _ := v.appTitle(r.App)
-				title += " in " + app
-			}
-		} else {
-			v.appIcon(r.App)
-			title, sub = v.appTitle(r.App)
-		}
-		Container(Attrs(Grow(1), Gap(1), MaxWidth(v.wide-190), Clip), func() {
-			Label(title, MaxLines(1), TextEllipsis(), when(r.Off, MutedText))
-			if r.Note != "" {
-				sub = strings.TrimPrefix(sub+" · "+r.Note, " · ")
-			}
-			if sub != "" {
-				Label(sub, FontSize(11), MutedText, MaxLines(1), TextEllipsis())
-			}
-			if hint := v.hint(list, r); hint != "" && !r.Off {
-				Label(hint, FontSize(11), ToneText(ToneWarning))
-			}
-		})
-		if r.Except {
-			Badge(NoIcon, "except", ToneAccent)
-		}
-		if iconAction("edit-"+r.String(), "Edit "+title, IcoPencil) && !v.switching {
-			v.editing, v.edited, v.editErr = &r, r, ""
-		}
-		if iconAction("remove-"+r.String(), "Remove "+title, IcoTrash2) && !v.switching {
-			v.remove(rules.List{r}, ipc.Command{Op: ipc.OpRemove, Mode: v.s.Mode, Rules: rules.List{r}})
-		}
-	})
-}
-
-// hint is List.Hint for the current list, which takes too long for every frame.
-func (v *view) hint(list rules.List, r rules.Rule) string {
-	h, ok := v.hints[r.String()]
-	if !ok {
-		if v.hints == nil {
-			v.hints = map[string]string{}
-		}
-		h = list.Hint(r)
-		v.hints[r.String()] = h
-	}
-	return h
-}
-
-// when applies a text style only if on is set.
-func when(on bool, style TextStyleFn) TextStyleFn {
-	if on {
-		return style
-	}
-	return func(*TextStyleAttrs) {}
-}
-
-func (v *view) ruleEditor() {
-	e := &v.edited
-	Container(Attrs(Pad(12), Gap(8), Expand), func() {
-		line := func(label, name, placeholder, err string, buf *string) {
-			Container(Attrs(Row, Expand, CrossMid, Gap(8)), func() {
-				Container(Attrs(FixWidth(56)), func() { Label(label, FontSize(12), MutedText) })
-				input("edit-"+name, placeholder, err, buf)
-			})
-		}
-		line("Site", "site", "any site", v.editErr, &e.Site)
-		line("App", "app", "any app", "", &e.App)
-		line("Note", "note", "", "", &e.Note)
-		line("Group", "group", "none", "", &e.Group)
-		NextAccessName("edit-except")
-		CheckBox(&e.Except, "Exception: treat this as not listed")
-		Container(Attrs(Row, Gap(8)), func() {
-			NextButtonType(ButtonPrimary)
-			NextAccessName("edit-save")
-			if Button(NoIcon, "Save") {
-				v.do(ipc.Command{Op: ipc.OpEdit, Mode: v.s.Mode, Old: v.editing, Rules: rules.List{*e}}, func(err string) {
-					if v.editErr = err; err == "" {
-						v.editing = nil
-					}
-				})
-			}
-			NextAccessName("edit-cancel")
-			if Button(NoIcon, "Cancel") {
-				v.editing = nil
-			}
+			p.do(ipc.Command{Op: ipc.OpAdd, Mode: cmd.Mode, Rules: list}, p.setErr)
 		})
 	})
+}
+
+// edit opens the editor for a rule.
+func (p *rulesPage) edit(old rules.Rule) {
+	if p.switching {
+		return
+	}
+	site, app := newField("edit-site", "Any site"), newField("edit-app", "Any app")
+	note, group := newField("edit-note", "Why it is listed"), newField("edit-group", "None")
+	site.in.SetText(old.Site)
+	app.in.SetText(old.App)
+	note.in.SetText(old.Note)
+	group.in.SetText(old.Group)
+	except := newToggle("edit-except", "Exception", nil)
+	except.jump(old.Except)
+	choose := iconButton("edit-app-pick", "app-window", "Choose an app", secondary, func() {
+		p.pickApp("Choose an app", true, nil, app.in.SetText)
+	})
+	choose.height = buttonHeight
+
+	var d *dialog
+	var ok *button
+	controls := func() []fyne.Disableable {
+		return []fyne.Disableable{site.in, app.in, note.in, group.in, except, choose, ok}
+	}
+	save := func() {
+		if ok.off {
+			return
+		}
+		lock(true, controls()...)
+		next := old
+		next.Site, next.App, next.Note, next.Group, next.Except = site.in.Text, app.in.Text, note.in.Text, group.in.Text, except.on
+		p.do(ipc.Command{Op: ipc.OpEdit, Mode: p.s.Mode, Old: &old, Rules: rules.List{next}}, func(err string) {
+			lock(false, controls()...)
+			if err == "" {
+				d.close()
+				return
+			}
+			p.failed(d, err)
+		})
+	}
+	ok = newButton("edit-save", "", "Save", primary, save)
+	line := func(name string, o fyne.CanvasObject) fyne.CanvasObject {
+		return col(5, newText(name, 12, colMuted, medium, oneLine), o)
+	}
+	d = p.openDialog("Edit rule", 460, false, col(14,
+		line("Site", site.Container),
+		line("App", row(6, grow(app.Container), choose)),
+		line("Note", note.Container),
+		line("Group", group.Container),
+		row(12, grow(col(1, body("Exception"), caption("Treat this as not listed, although another rule matches."))), except),
+	), buttons(ok, newButton("edit-cancel", "", "Cancel", secondary, func() { d.close() })))
+	for _, f := range []*field{site, app, note, group} {
+		f.in.OnSubmitted = func(string) { save() }
+		f.changed = d.clear
+	}
+	d.list = true
+	site.in.CursorColumn = len([]rune(old.Site))
+	p.win.Canvas().Focus(site.in)
 }

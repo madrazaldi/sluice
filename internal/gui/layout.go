@@ -3,6 +3,7 @@ package gui
 import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 )
 
 // Fyne asks objects for a minimum size without telling them how wide they will
@@ -335,9 +336,18 @@ func (l widthLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 	place(objs[0], bleed, 0, size.Width-2*bleed, size.Height)
 }
 
-func scrollBody(content fyne.CanvasObject) *fyne.Container {
+func scrollBody(content fyne.CanvasObject) (*fyne.Container, *container.Scroll) {
 	l := &bodyLayout{content: content}
-	return container.New(l, plain(container.NewVScroll(container.New(widthLayout{l}, content))))
+	s := container.NewVScroll(container.New(widthLayout{l}, content))
+	return container.New(l, plain(s)), s
+}
+
+// betweenLayout is for the line above a row of a list, in the middle of the gap.
+type betweenLayout struct{}
+
+func (betweenLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.Size{} }
+func (betweenLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	place(objs[0], 0, -(theme.Padding()+1)/2, size.Width, 1)
 }
 
 // filling makes a page whose last part gets the remaining height.

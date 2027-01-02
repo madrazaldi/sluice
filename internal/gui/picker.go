@@ -147,7 +147,6 @@ func (v *view) pick(name, placeholder string, all func() []choice, none func() s
 		func() fyne.CanvasObject { return newChoiceRow() },
 		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*choiceRow).set(v, shown[i], items.Refresh) },
 	)
-	items.HideSeparators = true
 	items.OnSelected = func(i widget.ListItemID) { done(shown[i]) }
 	empty := newText("", 13, colMuted, regular, oneLine)
 	filter := func(q string) {

@@ -34,6 +34,7 @@ type shell struct {
 
 	dialogs []*dialog
 	popup   *widget.PopUpMenu // the latest menu
+	away    bool              // the dialogs are hidden, without a connection
 }
 
 type navItem struct {
@@ -132,6 +133,9 @@ func (sh *shell) render() {
 	}
 	if !v.loaded || v.lost != "" {
 		// What the pages say may no longer be true, and their controls cannot work.
+		if v.lost != "" {
+			sh.hideDialogs()
+		}
 		sh.waiting.set(v.lost)
 		sh.status.show(colWarn, "Not connected")
 		sh.profile.Hide()
@@ -139,6 +143,7 @@ func (sh *shell) render() {
 		sh.root.Refresh()
 		return
 	}
+	sh.showDialogs()
 	names := v.s.ProfileNames()
 	sh.profile.Hidden = len(names) < 2
 	sh.profile.set("users", v.s.Title())
@@ -146,6 +151,39 @@ func (sh *shell) render() {
 	sh.open.render()
 	sh.content.Objects = []fyne.CanvasObject{sh.pages[sh.open]}
 	sh.root.Refresh()
+}
+
+// hideDialogs puts the dialogs away, with what is typed in them, and makes sure
+// that no hidden control gets keys.
+func (sh *shell) hideDialogs() {
+	if sh.away {
+		return
+	}
+	sh.away = true
+	sh.hideMenu()
+	sh.toastBox.Hide()
+	c := sh.v.win.Canvas()
+	for _, d := range slices.Backward(sh.dialogs) {
+		c.Overlays().Remove(d)
+	}
+	c.Unfocus()
+}
+
+func (sh *shell) showDialogs() {
+	if !sh.away {
+		return
+	}
+	sh.away = false
+	for _, d := range sh.dialogs {
+		sh.v.win.Canvas().Overlays().Add(d)
+	}
+}
+
+func (sh *shell) hideMenu() {
+	if sh.popup != nil {
+		sh.popup.Hide()
+		sh.popup = nil
+	}
 }
 
 // waiting tells that there is no connection to the main process.
@@ -346,6 +384,8 @@ type dialog struct {
 	close func()
 	list  bool   // it is about the list of rules in use
 	fill  func() // called when the programs are known
+	body  *container.Scroll
+	err   *text // what went wrong, above the content
 }
 
 func (d *dialog) Tapped(e *fyne.PointEvent) {
@@ -396,6 +436,24 @@ func (dialogLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
 	place(o[1], 0, top+dialogGap, s.Width, max(end-top-dialogGap, 0))
 }
 
+// fail shows an error, or none for "".
+func (d *dialog) fail(err string) {
+	d.err.set(brief(err))
+	d.Refresh()
+	d.body.ScrollToTop()
+}
+
+// lock turns controls off while a command with their content is running.
+func lock(on bool, controls ...fyne.Disableable) {
+	for _, c := range controls {
+		if on {
+			c.Disable()
+		} else {
+			c.Enable()
+		}
+	}
+}
+
 // openDialog shows a titled dialog. Without a foot, which has the buttons, the
 // content must cope with less height than it asks for.
 func (v *view) openDialog(name string, width float32, light bool, content, foot fyne.CanvasObject) *dialog {
@@ -406,7 +464,11 @@ func (v *view) openDialog(name string, width float32, light bool, content, foot 
 	head := row(12, grow(newText(name, 17, colText, semibold, wrapped)), iconButton("close", "x", "Close", ghost, d.close))
 	parts := []fyne.CanvasObject{head, content}
 	if foot != nil {
-		parts = []fyne.CanvasObject{head, scrollBody(content), foot}
+		d.err = newText("", 13, colDanger, regular, wrapped)
+		d.err.Hide()
+		var body *fyne.Container
+		body, d.body = scrollBody(col(12, d.err, content))
+		parts = []fyne.CanvasObject{head, body, foot}
 	}
 	d.panel = container.New(onLayout{}, back, inset(20, 18, container.New(dialogLayout{}, parts...)))
 	d.ExtendBaseWidget(d)
@@ -426,10 +488,7 @@ func (v *view) dismiss(d *dialog) {
 // listChanged closes what is about the list of rules in use, when that is about
 // to be another one. What is chosen there would end up in the wrong list.
 func (v *view) listChanged() {
-	if v.popup != nil {
-		v.popup.Hide()
-		v.popup = nil
-	}
+	v.hideMenu()
 	for _, d := range v.dialogs {
 		if d.list {
 			v.dismiss(d)
@@ -441,7 +500,7 @@ func (v *view) listChanged() {
 
 // closeDialog closes the topmost dialog.
 func (v *view) closeDialog() {
-	if n := len(v.dialogs); n > 0 {
+	if n := len(v.dialogs); n > 0 && !v.away {
 		v.dismiss(v.dialogs[n-1])
 	}
 }

@@ -2,6 +2,7 @@ package gui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"slices"
@@ -39,6 +40,7 @@ type overviewPage struct {
 	connect   *button
 	result    *fyne.Container
 	testing   bool
+	tests     int // counts what makes earlier results outdated
 }
 
 func (p *overviewPage) build() fyne.CanvasObject {
@@ -54,8 +56,10 @@ func (p *overviewPage) build() fyne.CanvasObject {
 	p.diagram = newDiagram()
 	p.note = caption("")
 	p.verify = small(newButton("verify", "refresh-cw", "Check now", secondary, p.check))
+	top := row(14, p.mark.Container, grow(col(2, p.headline, p.sub, p.hintRow)), fixed(0, 44, row(14, p.pause, p.enabled)))
+	top.Layout = rowLayout{gap: 14, top: true}
 	hero := card(0, 0, col(0,
-		inset(20, 18, row(14, p.mark.Container, grow(col(2, p.headline, p.sub, p.hintRow)), p.pause, p.enabled)),
+		inset(20, 18, top),
 		inset(20, 0, p.diagram.Container),
 		inset(0, 11, fixed(0, 0.5, caption(""))),
 		divider(),
@@ -65,7 +69,8 @@ func (p *overviewPage) build() fyne.CanvasObject {
 	p.site, p.app = newField("test-site", "example.com"), newField("test-app", "Any app")
 	p.site.in.OnSubmitted = func(string) { p.test(false) }
 	p.app.in.OnSubmitted = p.site.in.OnSubmitted
-	p.site.changed = p.testButtons
+	p.site.changed = p.outdated
+	p.app.changed = p.outdated
 	p.explain = newButton("test", "search", "Explain", primary, func() { p.test(false) })
 	p.connect = newButton("connect", "", "Try connecting", secondary, func() { p.test(true) })
 	p.testButtons()
@@ -178,8 +183,10 @@ func (p *overviewPage) headlines() (head, sub, pic string, t tone) {
 		return "Split tunneling is off", "Nothing uses an exit node at the moment either.", pic, t
 	case ph == tailnet.NoExit && s.Tailscale.OffersExit:
 		return head, "This computer offers itself as an exit node, so Tailscale does not let it use another one. Stop offering it first.", pic, t
+	case ph == tailnet.Disconnected:
+		return head, "Connect in Tailscale and choose an exit node. Your rules apply as soon as it is on.", pic, t
 	case ph != tailnet.Active:
-		return head, "Choose one in Tailscale, such as a Mullvad location. Your rules apply as soon as it is on.", pic, t
+		return head, "Choose an exit node in Tailscale, such as a Mullvad location. Your rules apply as soon as it is on.", pic, t
 	case s.PausedUntil != nil:
 		return head, rest, "pause", t
 	case s.Untrusted:
@@ -288,6 +295,19 @@ func (p *overviewPage) check() {
 	})
 }
 
+// routing is what decides where connections go.
+func routing(s *ipc.State) string {
+	b, _ := json.Marshal([]any{s.Config, s.Tailscale, s.Network, s.SystemProxy, s.Helper, s.PausedUntil, s.Untrusted, s.Idle, s.Problem, s.Inspect})
+	return string(b)
+}
+
+// outdated drops the result of the last test, and the one to come.
+func (p *overviewPage) outdated() {
+	p.tests++
+	p.result.Hide()
+	p.testButtons()
+}
+
 func (p *overviewPage) testButtons() {
 	off := p.testing || p.site.value() == ""
 	p.explain.setOff(off)
@@ -295,12 +315,14 @@ func (p *overviewPage) testButtons() {
 }
 
 func (p *overviewPage) test(try bool) {
-	sent, target, app := p.site.in.Text, p.site.value(), p.app.value()
+	target, app := p.site.value(), p.app.value()
 	if p.testing || target == "" {
 		return
 	}
+	p.site.fail("")
 	p.testing = true
 	p.testButtons()
+	test := p.tests
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -308,12 +330,16 @@ func (p *overviewPage) test(try bool) {
 		p.post(func() {
 			p.testing = false
 			p.testButtons()
-			if err != nil {
-				p.result.Hide()
-				p.answered(p.site, sent, "", err.Error())
+			if test != p.tests {
+				p.view.render()
 				return
 			}
-			p.showRoute(&r)
+			if err != nil {
+				p.result.Hide()
+				p.site.fail(err.Error())
+			} else {
+				p.showRoute(&r)
+			}
 			p.view.render()
 		})
 	}()

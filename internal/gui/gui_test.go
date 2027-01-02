@@ -260,6 +260,8 @@ func TestRender(t *testing.T) {
 	idle.Idle, idle.Exclude, idle.Verified, idle.Welcomed = true, rules.List{}, nil, false
 	offers := sample()
 	offers.Tailscale = tailnet.Status{Phase: tailnet.NoExit, OffersExit: true}
+	disconnected := offers
+	disconnected.Tailscale = tailnet.Status{Phase: tailnet.Disconnected}
 	missing := offers
 	missing.Tailscale = tailnet.Status{Phase: tailnet.Unavailable, Error: "x"}
 	problem := sample()
@@ -314,6 +316,12 @@ func TestRender(t *testing.T) {
 		"no-apps": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) { rulesPage(u); u.v.apps = ipc.Apps{}; u.v.pickApp("Add an app", false, nil, nil) }},
 		"toast": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
 			u.v.toast("Removed "+entries()[2].Host+entries()[2].Host, func() {})
+		}},
+		"disconnected": {s: disconnected},
+		"rules-error": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
+			u.v.rules.paste()
+			u.enter("paste", strings.Repeat("x", 1500)+"/")
+			u.click("paste-add")
 		}},
 		"rules":      {s: sample(), h: 1000, do: rulesPage},
 		"rules-dark": {s: sample(), dark: true, do: rulesPage},
@@ -594,8 +602,33 @@ func TestLostConnection(t *testing.T) {
 	if !u.gone("enabled") || u.v.status.text.s != "Not connected" {
 		t.Error("the window still shows a state")
 	}
+	// What was being typed is kept, out of reach.
 	u.v.lost = ""
 	u.v.set(sample())
+	u.click("nav-rules")
+	u.enter("entry", "hidden.example")
+	u.v.lost = "sluice is not running"
+	u.v.render()
+	if f := u.w.Canvas().Focused(); f != nil {
+		t.Errorf("a hidden %T has the focus", f)
+	}
+	u.v.lost = ""
+	u.v.render()
+	u.v.rules.edit(sample().Exclude[0])
+	u.enter("edit-note", "a draft")
+	u.v.lost = "sluice is not running"
+	u.v.render()
+	if u.w.Canvas().Overlays().Top() != nil {
+		t.Error("a dialog can be used without a connection")
+	}
+	u.key(fyne.KeyEscape)
+	u.v.lost = ""
+	u.v.set(sample())
+	if o, _ := u.find("edit-note"); o == nil || o.(*entry).Text != "a draft" {
+		t.Error("the draft is gone")
+	}
+	u.v.closeDialog()
+	u.click("nav-overview")
 	if u.gone("enabled") || u.v.overview.site.value() != "example.com" {
 		t.Error("the page did not come back as it was")
 	}
@@ -730,5 +763,94 @@ func TestAppsArriveLate(t *testing.T) {
 	u.key(fyne.KeyReturn)
 	if c := u.command(); c.Op != ipc.OpAdd || c.Rules[0].App != "/usr/bin/foo" {
 		t.Errorf("choosing: %+v", c)
+	}
+}
+
+func TestOutdatedRoute(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	s := sample()
+	u.v.set(s)
+	p := u.v.overview
+	shown := func() bool { return p.result.Visible() }
+	p.site.in.SetText("example.com")
+	p.showRoute(&ipc.Route{Host: "example.com"})
+	s.Rev++
+	s.Warnings = []ipc.Warning{{Title: "unrelated"}}
+	u.v.set(s)
+	if !shown() {
+		t.Error("an unrelated change dropped the result")
+	}
+	s.Exclude = slices.Clone(s.Exclude)
+	s.Exclude[0].Off = true
+	u.v.set(s)
+	if shown() {
+		t.Error("the result is shown although the rules changed")
+	}
+	p.showRoute(&ipc.Route{Host: "example.com"})
+	p.site.in.SetText("example.org")
+	if shown() {
+		t.Error("the result is shown for another site")
+	}
+	// The same goes for a reply on its way.
+	p.test(false)
+	p.site.in.SetText("example.net")
+	u.wait("the reply", func() bool { return !p.testing })
+	if p.site.err.Visible() {
+		t.Error("the error is about the previous site")
+	}
+}
+
+// TestSaving checks that nothing can be changed, or sent twice, while the
+// content of a dialog is being saved.
+func TestSaving(t *testing.T) {
+	be := &fakeBackend{}
+	u := open(t, be, false, minWidth, minHeight)
+	u.v.set(sample())
+	u.v.rules.edit(sample().Exclude[0])
+	note, _ := u.find("edit-note")
+	u.click("edit-save")
+	u.click("edit-save")
+	if !note.(*entry).Disabled() {
+		t.Error("the note can be changed while it is saved")
+	}
+	d := u.v.dialogs[0]
+	u.wait("the error", func() bool { return d.err.Visible() })
+	u.command()
+	if note.(*entry).Disabled() {
+		t.Error("the note cannot be changed after the error")
+	}
+	u.v.closeDialog()
+
+	// A long error is cut, and above what it is about.
+	u.v.rules.paste()
+	u.enter("paste", strings.Repeat("x", 1500)+"/")
+	u.click("paste-add")
+	d = u.v.dialogs[0]
+	if n := len([]rune(d.err.s)); n == 0 || n > 240 {
+		t.Errorf("an error of %d letters", n)
+	}
+}
+
+func TestImport(t *testing.T) {
+	s := sample()
+	after := s
+	after.Mode = rules.Include
+	u := open(t, &fakeBackend{state: &after}, false, width, height)
+	u.v.set(s)
+	u.click("nav-rules")
+	u.v.rules.paste()
+	in, _ := u.find("paste")
+	in.(*entry).SetText(string(s.Export()))
+	u.click("paste-add")
+	u.click("confirm")
+	u.wait("the import", func() bool { return u.v.s.Mode == rules.Include && len(u.v.dialogs) == 0 })
+	said := ""
+	objects(u.v.toastBox, fyne.Position{}, func(o fyne.CanvasObject, _ fyne.Position) {
+		if x, ok := o.(*text); ok && said == "" {
+			said = x.s
+		}
+	})
+	if said != "Imported 2 profiles" {
+		t.Errorf("it says %q", said)
 	}
 }

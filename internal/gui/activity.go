@@ -15,6 +15,7 @@ import (
 	"github.com/madrazaldi/sluice/internal/rules"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -51,7 +52,11 @@ func (p *activityPage) build() fyne.CanvasObject {
 	p.list = newList(
 		func() int { return len(p.shown) },
 		func() fyne.CanvasObject { return newEntryRow(p) },
-		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*entryRow).set(p.shown[i]) },
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			r := o.(*entryRow)
+			r.line.Hidden = i == 0
+			r.set(p.shown[i])
+		},
 	)
 	p.list.OnSelected = func(widget.ListItemID) { p.list.UnselectAll() }
 	p.empty = newText("", 13, colMuted, regular, oneLine)
@@ -150,6 +155,7 @@ type entryRow struct {
 	time      *text
 	add       *button
 	content   *fyne.Container
+	line      *fyne.Container
 }
 
 func newEntryRow(p *activityPage) *entryRow {
@@ -161,6 +167,7 @@ func newEntryRow(p *activityPage) *entryRow {
 	r.sizes = fixed(72, 0, col(0, r.down, r.up))
 	r.content = inset(14, 0, row(12, r.tile.Container, grow(col(0, r.host, r.sub)), fixed(68, 0, row(0, grow(caption("")), r.way.Container)),
 		r.sizes, fixed(54, 0, r.time), r.add))
+	r.line = container.New(betweenLayout{}, newBox(colBorder, colNone, 0))
 	r.ExtendBaseWidget(r)
 	return r
 }
@@ -172,7 +179,9 @@ func (r *entryRow) Resize(s fyne.Size) {
 	r.BaseWidget.Resize(s)
 }
 
-func (r *entryRow) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(r.content) }
+func (r *entryRow) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(onTop(r.line, r.content))
+}
 
 func (r *entryRow) set(e proxy.Entry) {
 	r.e = e

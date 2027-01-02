@@ -157,10 +157,14 @@ func (v *view) set(s ipc.State) {
 	first := !v.loaded
 	v.loaded = true
 	if s.Rev >= v.s.Rev { // otherwise a late reply
-		if s.Mode != v.s.Mode || s.Config.Profile.Name != v.s.Config.Profile.Name {
+		if s.Mode != v.s.Mode || s.Title() != v.s.Title() {
 			v.listChanged()
 		}
+		rerouted := routing(&s) != routing(&v.s)
 		v.s = s
+		if rerouted {
+			v.overview.outdated()
+		}
 		if !s.History {
 			v.activity.forget()
 		}
@@ -174,6 +178,10 @@ func (v *view) set(s ipc.State) {
 
 // do runs a command without blocking the UI. done gets the error text, or "".
 func (v *view) do(c ipc.Command, done func(err string)) {
+	if v.lost != "" {
+		done(v.lost)
+		return
+	}
 	go func() {
 		s, err := v.be.Do(c)
 		v.post(func() {

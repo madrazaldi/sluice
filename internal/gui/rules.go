@@ -82,7 +82,11 @@ func (p *rulesPage) build() fyne.CanvasObject {
 	p.list = newList(
 		func() int { return len(p.items) },
 		func() fyne.CanvasObject { return newRuleRow(p) },
-		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*ruleRow).set(p.items[i]) },
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			r := o.(*ruleRow)
+			r.line.Hidden = i == 0
+			r.set(p.items[i])
+		},
 	)
 	p.list.OnSelected = func(i widget.ListItemID) {
 		p.list.UnselectAll()
@@ -96,7 +100,7 @@ func (p *rulesPage) build() fyne.CanvasObject {
 		center(newText("Nothing listed yet", 15, colText, semibold, oneLine)),
 		center(newText("Add a site, an app, or all sites of a service above.", 13, colMuted, regular, oneLine)))))
 	return filling(16, title("Rules"), modes,
-		col(6, adder, caption("A site includes its subdomains. \"example.com @firefox\" is a site in one app, \"!\" in front makes an exception.")),
+		col(6, adder, caption("Sites include their subdomains, and IP ranges work too. \"example.com @firefox\" is for one app, \"!\" makes an exception.")),
 		p.tools, card(6, 6, onTop(p.empty, center(p.none), plain(p.list))))
 }
 
@@ -231,7 +235,7 @@ func (p *rulesPage) moreMenu() {
 // dropped adds apps that are dropped on the window. Only on macOS, the files of
 // apps are also what their rules name.
 func (p *rulesPage) dropped(_ fyne.Position, files []fyne.URI) {
-	if runtime.GOOS != "darwin" || p.open != page(p) || p.switching {
+	if runtime.GOOS != "darwin" || p.lost != "" || p.open != page(p) || p.switching {
 		return
 	}
 	list := rules.List{}
@@ -246,41 +250,55 @@ func (p *rulesPage) paste() {
 	in := newEntry("paste", "example.com\nexample.org\n…")
 	in.MultiLine, in.Wrapping = true, fyne.TextWrapBreak
 	in.SetMinRowsVisible(8)
-	fail := newText("", 12, colDanger, regular, wrapped)
-	fail.Hide()
 	var d *dialog
+	var add *button
 	done := func(err string) {
+		lock(false, in, add)
 		if err == "" {
 			d.close()
 			return
 		}
-		fail.set(err)
-		d.Refresh()
+		d.fail(err)
 	}
+	add = newButton("paste-add", "", "Add", primary, func() {
+		profiles, list, err := config.ParseImport(in.Text)
+		switch {
+		case err != nil:
+			done(err.Error())
+		case profiles != nil:
+			p.confirmImport(profiles, func() {
+				lock(true, in, add)
+				d.list = false // the import may change the list, and that is fine
+				p.do(ipc.Command{Op: ipc.OpImport, Profiles: profiles}, func(err string) {
+					d.list = true
+					if done(err); err == "" {
+						what := "1 profile"
+						if len(profiles) > 1 {
+							what = fmt.Sprintf("%d profiles", len(profiles))
+						}
+						p.toast("Imported "+what, nil)
+					}
+				})
+			})
+		case !p.switching:
+			lock(true, in, add)
+			p.addRules(list, done)
+		}
+	})
 	d = p.openDialog("Paste or import", 520, false, col(12,
 		caption("Sites separated by spaces, commas or lines, or a backup of your rules."), in),
-		col(12, fail, buttons(newButton("paste-add", "", "Add", primary, func() {
-			profiles, list, err := config.ParseImport(in.Text)
-			switch {
-			case err != nil:
-				done(err.Error())
-			case profiles != nil:
-				p.confirmImport(profiles, done)
-			case !p.switching:
-				p.addRules(list, done)
-			}
-		}), newButton("paste-cancel", "", "Cancel", secondary, func() { d.close() }))))
+		buttons(add, newButton("paste-cancel", "", "Cancel", secondary, func() { d.close() })))
 	d.list = true
 	p.win.Canvas().Focus(in)
 }
 
-func (p *rulesPage) confirmImport(list []config.Profile, done func(string)) {
+func (p *rulesPage) confirmImport(list []config.Profile, do func()) {
 	names := []string{}
 	for _, f := range list {
 		names = append(names, f.Title())
 	}
 	p.confirm("Import these profiles?", strings.Join(names, ", ")+"\n\nProfiles of yours with the same names are replaced.",
-		"Import", primary, func() { p.do(ipc.Command{Op: ipc.OpImport, Profiles: list}, done) })
+		"Import", primary, do)
 }
 
 // fill puts the rules that match the search into the list.
@@ -374,6 +392,7 @@ type ruleRow struct {
 	p  *rulesPage
 	it ruleItem
 
+	line             *fyne.Container // to the row above
 	rule             *fyne.Container
 	tile             *tile
 	title, sub, hint *text
@@ -418,6 +437,7 @@ func newRuleRow(p *rulesPage) *ruleRow {
 	})
 	r.allOn.scale = .85
 	r.head = onTop(newBox(colNeutral, colNone, 8), inset(14, 0, row(12, grow(r.name), r.size, r.removeAll, r.allOn)))
+	r.line = container.New(betweenLayout{}, newBox(colBorder, colNone, 0))
 	r.ExtendBaseWidget(r)
 	return r
 }
@@ -425,7 +445,7 @@ func newRuleRow(p *rulesPage) *ruleRow {
 func (r *ruleRow) MinSize() fyne.Size { return fyne.NewSize(200, 52) }
 
 func (r *ruleRow) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(container.New(onLayout{}, r.rule, r.head))
+	return widget.NewSimpleRenderer(onTop(r.line, r.rule, r.head))
 }
 
 func (r *ruleRow) set(it ruleItem) {
@@ -534,22 +554,29 @@ func (p *rulesPage) edit(old rules.Rule) {
 		p.pickApp("Choose an app", true, nil, app.in.SetText)
 	})
 	choose.height = buttonHeight
-	fail := newText("", 12, colDanger, regular, wrapped)
-	fail.Hide()
 
 	var d *dialog
+	var ok *button
+	controls := func() []fyne.Disableable {
+		return []fyne.Disableable{site.in, app.in, note.in, group.in, except, choose, ok}
+	}
 	save := func() {
+		if ok.off {
+			return
+		}
+		lock(true, controls()...)
 		next := old
 		next.Site, next.App, next.Note, next.Group, next.Except = site.in.Text, app.in.Text, note.in.Text, group.in.Text, except.on
 		p.do(ipc.Command{Op: ipc.OpEdit, Mode: p.s.Mode, Old: &old, Rules: rules.List{next}}, func(err string) {
+			lock(false, controls()...)
 			if err == "" {
 				d.close()
 				return
 			}
-			fail.set(err)
-			d.Refresh()
+			d.fail(err)
 		})
 	}
+	ok = newButton("edit-save", "", "Save", primary, save)
 	line := func(name string, o fyne.CanvasObject) fyne.CanvasObject {
 		return col(5, newText(name, 12, colMuted, medium, oneLine), o)
 	}
@@ -559,9 +586,7 @@ func (p *rulesPage) edit(old rules.Rule) {
 		line("Note", note.Container),
 		line("Group", group.Container),
 		row(12, grow(col(1, body("Exception"), caption("Treat this as not listed, although another rule matches."))), except),
-	), col(12, fail,
-		buttons(newButton("edit-save", "", "Save", primary, save), newButton("edit-cancel", "", "Cancel", secondary, func() { d.close() })),
-	))
+	), buttons(ok, newButton("edit-cancel", "", "Cancel", secondary, func() { d.close() })))
 	for _, f := range []*field{site, app, note, group} {
 		f.in.OnSubmitted = func(string) { save() }
 	}

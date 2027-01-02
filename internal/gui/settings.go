@@ -3,6 +3,7 @@ package gui
 import (
 	"cmp"
 	"context"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,7 +23,6 @@ type settingsPage struct {
 
 	dns, port   *field
 	profileName *field
-	startPort   int // the port in use
 	checks      []ipc.Check
 	checking    bool
 
@@ -45,7 +45,6 @@ func (p *settingsPage) build() fyne.CanvasObject {
 func (p *settingsPage) load() {
 	p.dns.in.SetText(strings.Join(p.s.DNSServers, ", "))
 	p.port.in.SetText(strconv.Itoa(p.s.ProxyPort))
-	p.startPort = p.s.ProxyPort
 }
 
 // pick opens a tab.
@@ -293,7 +292,7 @@ func (p *settingsPage) connection() []fyne.CanvasObject {
 	p.port.changed = func() { savePort.setOff(p.port.in.Text == strconv.Itoa(p.s.ProxyPort)) }
 	p.port.changed()
 	note := "Apps with a proxy setting of their own can use " + s.ProxyAddr + ", HTTP or SOCKS5."
-	if s.ProxyPort != p.startPort {
+	if _, port, err := net.SplitHostPort(s.ProxyAddr); err == nil && port != strconv.Itoa(s.ProxyPort) {
 		note = "Used from the next start of sluice."
 	}
 	rows = append(rows, inset(16, 12, row(16, grow(col(2, body("Port"), caption(note), p.port.err)),

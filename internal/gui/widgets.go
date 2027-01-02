@@ -844,6 +844,7 @@ type keyList struct{ widget.List }
 func newList(length func() int, create func() fyne.CanvasObject, update func(widget.ListItemID, fyne.CanvasObject)) *keyList {
 	l := &keyList{}
 	l.Length, l.CreateItem, l.UpdateItem = length, create, update
+	l.HideSeparators = true // they keep their color when the theme changes
 	l.ExtendBaseWidget(l)
 	return l
 }
@@ -901,8 +902,16 @@ func newField(name, placeholder string) *field {
 	return f
 }
 
+// brief shortens an error that quotes a long text.
+func brief(s string) string {
+	if r := []rune(s); len(r) > 240 {
+		return string(r[:160]) + " … " + string(r[len(r)-60:])
+	}
+	return s
+}
+
 func (f *field) fail(s string) {
-	f.err.set(s)
+	f.err.set(brief(s))
 	if s == "" {
 		f.ring.Hide()
 	} else {

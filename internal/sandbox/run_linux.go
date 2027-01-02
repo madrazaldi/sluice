@@ -29,7 +29,9 @@ const (
 
 	connFD = 3 // the connection to the main process, in Init
 
-	maxHello = 16 << 10 // size of the message that describes the program
+	// maxHello is the size of the message that describes the program. JSON may
+	// need six bytes for one of the up to 4096 in a path.
+	maxHello = 32 << 10
 )
 
 var (

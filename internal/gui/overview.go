@@ -271,6 +271,10 @@ func (v *view) showRoute(r *ipc.Route) {
 		title = r.Host + " uses the exit node"
 	}
 	lines := []string{"Because: " + r.Reason + "."}
+	if r.Bypass && !r.Proxied {
+		title = r.Host + " uses your normal connection, if the app connects through sluice"
+		lines = append(lines, "Apps that follow the system proxy settings do not at the moment.")
+	}
 	if r.DependsOnApp {
 		lines = append(lines, "This depends on the app; enter one to see.")
 	}

@@ -638,3 +638,25 @@ func TestSandboxRecheck(t *testing.T) {
 		conn.Close()
 	}
 }
+
+// A rule for an address holds whatever names the address is known by.
+func TestSandboxAddressRules(t *testing.T) {
+	site := rules.Rule{Site: "203.0.113.0/24"}
+	except := site
+	except.Except = true
+	for _, cfg := range []func(*config.Config){
+		func(c *config.Config) { c.Mode, c.Include = rules.Include, rules.List{site} },
+		func(c *config.Config) { c.Exclude = rules.List{except, {Site: "cdn.example"}} },
+	} {
+		a, ft, _, _, stop := start(t, cfg)
+		ft.set(active)
+		a.apply()
+		s := &session{app: a, who: rules.App{Paths: []string{"/bin/x"}}, follow: true, names: map[netip.Addr][]string{}}
+		ip := netip.MustParseAddr("203.0.113.9")
+		s.learn("cdn.example", []netip.Addr{ip})
+		if s.bypasses(s.host(ip)) {
+			t.Error("the address leaves the exit node once it has a name")
+		}
+		stop()
+	}
+}

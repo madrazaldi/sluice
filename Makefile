@@ -24,7 +24,7 @@ app:
 	./scripts/bundle-macos.sh
 
 install-linux: build
-	install -D dist/sluice $(HOME)/.local/bin/sluice
+	install -D $(OUT) $(HOME)/.local/bin/sluice
 	mkdir -p $(HOME)/.local/share/icons/hicolor/256x256/apps $(HOME)/.local/share/applications
 	go run ./scripts/icon $(HOME)/.local/share/icons/hicolor/256x256/apps/sluice.png
 	sed 's|^Exec=.*|Exec=$(HOME)/.local/bin/sluice|' packaging/sluice.desktop > $(HOME)/.local/share/applications/sluice.desktop

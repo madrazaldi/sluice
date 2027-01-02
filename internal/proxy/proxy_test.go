@@ -265,7 +265,7 @@ func TestHistory(t *testing.T) {
 	var got []Entry
 	for range 100 { // streams end, and apps are found, a little later
 		got = f.s.History.Entries()
-		if len(got) == 3 && !got[0].Open && !got[1].Open && got[2].App != "" {
+		if len(got) == 3 && !got[0].Open && !got[1].Open && got[0].App != "" && got[2].App != "" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

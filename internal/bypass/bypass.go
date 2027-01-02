@@ -374,6 +374,13 @@ func race(ctx context.Context, ips []netip.Addr, delay time.Duration, dial func(
 		timer.Reset(delay)
 	}
 	start()
+	drain := func(n int) {
+		for range n {
+			if late := <-results; late.c != nil {
+				late.c.Close()
+			}
+		}
+	}
 	var errs []error
 	for {
 		next := timer.C
@@ -386,18 +393,13 @@ func race(ctx context.Context, ips []netip.Addr, delay time.Duration, dial func(
 		case r := <-results:
 			pending--
 			if r.err == nil {
-				go func() {
-					for range pending {
-						if late := <-results; late.c != nil {
-							late.c.Close()
-						}
-					}
-				}()
+				go drain(pending)
 				return r.c, nil
 			}
 			errs = append(errs, r.err)
 			switch {
 			case ctx.Err() != nil:
+				go drain(pending)
 				return nil, errors.Join(errs...)
 			case started < len(ips):
 				start()

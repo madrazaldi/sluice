@@ -35,6 +35,8 @@ type rulesPage struct {
 	edited  rules.Rule
 	editErr string
 
+	hints map[string]string // by rule, for the current state
+
 	pasting       bool
 	paste         string
 	pasteErr      string
@@ -410,6 +412,7 @@ func (v *view) groupRow(name string, members rules.List) {
 
 // remove runs cmd, which removes list, and offers to undo it.
 func (v *view) remove(list rules.List, cmd ipc.Command) {
+	profile := v.s.Config.Profile.Name
 	v.do(cmd, func(err string) {
 		if v.setErr(err); err != "" {
 			return
@@ -424,6 +427,10 @@ func (v *view) remove(list rules.List, cmd ipc.Command) {
 				Container(Attrs(MaxWidth(200)), func() { Label("Removed "+what, FontSize(12)) })
 				if action("undo", "Undo") {
 					DismissToast(id)
+					if now := v.s.Config.Profile.Name; now != profile {
+						v.setErr("Cannot undo: the rules were removed from another profile.")
+						return
+					}
 					v.do(ipc.Command{Op: ipc.OpAdd, Mode: cmd.Mode, Rules: list}, v.setErr)
 				}
 			})
@@ -471,7 +478,7 @@ func (v *view) ruleRow(list rules.List, r rules.Rule) {
 			if sub != "" {
 				Label(sub, FontSize(11), MutedText, MaxLines(1), TextEllipsis())
 			}
-			if hint := list.Hint(r); hint != "" && !r.Off {
+			if hint := v.hint(list, r); hint != "" && !r.Off {
 				Label(hint, FontSize(11), ToneText(ToneWarning))
 			}
 		})
@@ -485,6 +492,19 @@ func (v *view) ruleRow(list rules.List, r rules.Rule) {
 			v.remove(rules.List{r}, ipc.Command{Op: ipc.OpRemove, Mode: v.s.Mode, Rules: rules.List{r}})
 		}
 	})
+}
+
+// hint is List.Hint for the current list, which takes too long for every frame.
+func (v *view) hint(list rules.List, r rules.Rule) string {
+	h, ok := v.hints[r.String()]
+	if !ok {
+		if v.hints == nil {
+			v.hints = map[string]string{}
+		}
+		h = list.Hint(r)
+		v.hints[r.String()] = h
+	}
+	return h
 }
 
 // when applies a text style only if on is set.

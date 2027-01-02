@@ -53,11 +53,11 @@ func (d *Dialer) Ping(ctx context.Context, ip netip.Addr, direct bool, seq uint1
 	}
 	b := make([]byte, 64<<10)
 	for {
-		n, _, err := unix.Recvfrom(fd, b, 0) // only answers to this socket arrive
+		n, from, err := unix.Recvfrom(fd, b, 0) // only answers to this socket arrive
 		if err != nil {
 			return err
 		}
-		if n >= 8 && (b[0] == 0 || b[0] == 129) && binary.BigEndian.Uint16(b[6:]) == seq {
+		if sender(from) == ip.WithZone("") && n >= 8 && (b[0] == 0 || b[0] == 129) && binary.BigEndian.Uint16(b[6:]) == seq {
 			return nil
 		}
 	}
@@ -70,6 +70,16 @@ func (d *Dialer) PingAddr(ctx context.Context, ip netip.Addr, _ bool, _, seq uin
 		return errors.New("not reachable from here")
 	}
 	return d.Ping(ctx, ip, true, seq, data)
+}
+
+func sender(a unix.Sockaddr) netip.Addr {
+	switch a := a.(type) {
+	case *unix.SockaddrInet4:
+		return netip.AddrFrom4(a.Addr)
+	case *unix.SockaddrInet6:
+		return netip.AddrFrom16(a.Addr)
+	}
+	return netip.Addr{}
 }
 
 func as4(ip netip.Addr) (a [4]byte) {

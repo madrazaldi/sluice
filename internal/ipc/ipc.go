@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -99,10 +100,16 @@ type Address struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// OK reports whether the traffic really is split.
-func (v *Verification) OK() bool {
-	return v.Exit.IP != "" && v.Direct.IP != "" && v.Exit.IP != v.Direct.IP
+// Comparable reports whether both addresses are known and of the same family.
+// The two families of one connection differ even if nothing is split.
+func (v *Verification) Comparable() bool {
+	a, err := netip.ParseAddr(v.Exit.IP)
+	b, err2 := netip.ParseAddr(v.Direct.IP)
+	return err == nil && err2 == nil && a.Unmap().Is4() == b.Unmap().Is4()
 }
+
+// OK reports whether the traffic really is split.
+func (v *Verification) OK() bool { return v.Comparable() && v.Exit.IP != v.Direct.IP }
 
 // List returns the rules of the active mode.
 func (s *State) List() rules.List { return *s.Config.List(s.Mode) }

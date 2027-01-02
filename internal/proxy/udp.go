@@ -125,6 +125,9 @@ func (s *Server) udpFlow(ctx context.Context, pc *net.UDPConn, client netip.Addr
 	for {
 		select {
 		case b := <-out:
+			if ctx.Err() != nil { // the rules changed; up closes a little later
+				return
+			}
 			if _, err := up.Write(b); err == nil {
 				rec.Sent(len(b))
 			}

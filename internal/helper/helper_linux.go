@@ -88,7 +88,7 @@ func (s *server) serve(ctx context.Context, ln *net.UnixListener) error {
 		wg.Go(func() {
 			defer c.Close()
 			defer context.AfterFunc(ctx, func() { c.Close() })()
-			if err := s.handle(c); err != nil {
+			if err := s.handle(ctx, c); err != nil {
 				log.Print(err)
 				json.NewEncoder(c).Encode(reply{err.Error()})
 			}
@@ -110,7 +110,7 @@ func peer(c *net.UnixConn) (*unix.Ucred, error) {
 
 // handle serves one client until it disconnects. A client can only affect
 // programs of its own user.
-func (s *server) handle(c *net.UnixConn) error {
+func (s *server) handle(ctx context.Context, c *net.UnixConn) error {
 	cred, err := peer(c)
 	if err != nil {
 		return err
@@ -129,7 +129,7 @@ func (s *server) handle(c *net.UnixConn) error {
 		return errors.New("another sluice of this user is using the helper")
 	}
 	defer func() {
-		x.release()
+		x.release(ctx)
 		s.mu.Lock()
 		delete(s.users, cred.Uid)
 		s.mu.Unlock()
@@ -547,11 +547,26 @@ func daddr(p netip.Prefix) string {
 	return family + " daddr " + p.String()
 }
 
-// release puts everything back.
-func (x *session) release() {
+// release puts everything back. It does not give up on the packet rules, which
+// could send traffic around the exit node, until the service stops.
+func (x *session) release(ctx context.Context) {
+	undo := func() error {
+		return x.s.nft(fmt.Sprintf("table %s\ndelete table %s\n", x.table(), x.table()))
+	}
 	if x.applied != "" {
-		if err := x.s.nft(fmt.Sprintf("table %s\ndelete table %s\n", x.table(), x.table())); err != nil {
-			log.Print(err)
+		if err := undo(); err != nil {
+			log.Printf("the packet rules are still in place, trying again: %v", err)
+			defer func() {
+				for err != nil {
+					select {
+					case <-ctx.Done(): // the service cleans up after this
+						return
+					case <-time.After(time.Second):
+					}
+					err = undo()
+				}
+				log.Print("the packet rules are gone now")
+			}()
 		}
 	}
 	for g := range x.groups {

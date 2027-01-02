@@ -316,6 +316,8 @@ type plan struct {
 	set    *rules.Set // nil if there is nothing to split
 	engage bool       // the system proxy
 	policy *helper.Policy
+	// current reports whether no newer plan was made.
+	current func() bool
 	// unhelpful is why the helper cannot be used.
 	unhelpful error
 	// describe puts all of this into the published state, unless a newer plan
@@ -376,6 +378,11 @@ func (a *App) apply() plan {
 	a.applied = &p.ts
 	a.plans++
 	number := a.plans
+	p.current = func() bool {
+		a.applyMu.Lock()
+		defer a.applyMu.Unlock()
+		return number == a.plans
+	}
 	p.describe = func(s *ipc.State) {
 		if number < a.described {
 			return // the user changed something in the meantime
@@ -398,8 +405,12 @@ func (a *App) apply() plan {
 func (a *App) reconcile() {
 	a.joinNetwork()
 	p := a.apply()
+	h := ipc.Helper{Supported: helper.Supported, Running: a.helper.Available()}
 	if p.policy == nil {
-		a.helper.Set(nil)
+		if err := a.helper.Set(nil); err != nil {
+			h.Error = err.Error()
+			log.Printf("helper: %v", err)
+		}
 	}
 	sp := ipc.SystemProxy{Managed: p.cfg.ManageSystemProxy}
 	var err error
@@ -413,11 +424,19 @@ func (a *App) reconcile() {
 		sp.Error = err.Error()
 		log.Printf("system proxy: %v", err)
 	}
-	h := ipc.Helper{Supported: helper.Supported, Running: a.helper.Available()}
-	if p.unhelpful != nil {
+	if p.unhelpful != nil && h.Error == "" {
 		h.Error = p.unhelpful.Error()
-	} else if p.policy != nil {
-		if err := a.helper.Set(p.policy); err != nil {
+	} else if p.policy != nil && p.current() {
+		err := a.helper.Set(p.policy)
+		if err == nil && !p.current() {
+			// The user changed something meanwhile. The next reconcile, which
+			// is due already, sets the helper up again if it is still wanted.
+			err = a.helper.Set(nil)
+			if err == nil {
+				err = errors.New("the settings have just changed")
+			}
+		}
+		if err != nil {
 			h.Error = err.Error()
 			log.Printf("helper: %v", err)
 		} else {

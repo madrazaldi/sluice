@@ -69,6 +69,8 @@ WantedBy=graphical-session.target
 }
 
 func entry(exe string) string {
-	q := strings.NewReplacer("$", `\\$`, "`", "\\\\`").Replace(quote(exe))
+	// Two layers: a quoted argument inside of a string, each with escapes.
+	q := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`", "%", "%%").Replace(exe)
+	q = `"` + strings.ReplaceAll(q, `\`, `\\`) + `"`
 	return "[Desktop Entry]\nType=Application\nName=sluice\nComment=Split tunneling for Tailscale exit nodes\nExec=" + q + "\nIcon=sluice\n"
 }

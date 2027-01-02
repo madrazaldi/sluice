@@ -105,8 +105,8 @@ func diag(local, remote netip.AddrPort) (inode uint32, ok bool) {
 		return 0, false
 	}
 	if ne.Uint16(resp[4:]) != unix.SOCK_DIAG_BY_FAMILY {
-		// An error. Without such a socket there is nobody to identify.
-		return 0, unix.Errno(-int32(ne.Uint32(resp[unix.SizeofNlMsghdr:]))) == unix.ENOENT
+		// An error. There may be no such socket, or no support for this.
+		return 0, false
 	}
 	if n < msg {
 		return 0, false

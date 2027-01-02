@@ -22,6 +22,7 @@ import (
 	"github.com/madrazaldi/sluice/internal/presets"
 	"github.com/madrazaldi/sluice/internal/proc"
 	"github.com/madrazaldi/sluice/internal/rules"
+	"github.com/madrazaldi/sluice/internal/tailnet"
 )
 
 // Do executes a command from a user interface.
@@ -49,6 +50,9 @@ func (a *App) Do(c ipc.Command) error {
 		a.update(func(s *ipc.State) { s.Autostart = autostart.Enabled() })
 		return nil
 	case ipc.OpVerify:
+		if a.tail.Status().Phase != tailnet.Active {
+			return errors.New("no exit node is in use, so there is nothing to compare")
+		}
 		a.verify()
 		return nil
 	case ipc.OpLaunch:

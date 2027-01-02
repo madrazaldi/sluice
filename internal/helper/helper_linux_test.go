@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,6 +196,14 @@ func TestInside(t *testing.T) {
 
 	s := newServer()
 	s.slice = func(uint32) string { return slice }
+	var failures atomic.Int32 // to undo the packet rules
+	s.nft = func(script string) error {
+		if !strings.Contains(script, "{") && failures.Load() > 0 {
+			failures.Add(-1)
+			return errors.New("busy")
+		}
+		return runNFT(script)
+	}
 	sock := filepath.Join(dir, "s")
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
 	if err != nil {
@@ -255,8 +264,6 @@ func TestInside(t *testing.T) {
 	if got := late.try(t); got != direct {
 		t.Errorf("started later: %q", got)
 	}
-	set(rules.Exclude, nil, app, rules.Rule{App: "listed", Except: true})
-	check("exception", blocked, blocked)
 	set(rules.Exclude, nil, app, rules.Rule{Site: "198.51.100.0/24", Except: true}, rules.Rule{Site: "198.51.0.0/16"})
 	check("network exception", blocked, blocked)
 	set(rules.Exclude, nil, rules.Rule{Site: "198.51.100.0/24"})
@@ -289,9 +296,12 @@ func TestInside(t *testing.T) {
 		}
 	}
 
-	// Disconnecting undoes everything.
-	c.Set(nil)
-	time.Sleep(300 * time.Millisecond)
+	// Disconnecting undoes everything, before Set returns, even if that fails
+	// at first.
+	failures.Store(2)
+	if err := c.Set(nil); err != nil || failures.Load() != 0 {
+		t.Errorf("undoing: %v, %d failures left", err, failures.Load())
+	}
 	check("after disconnecting", blocked, blocked)
 	if g, _ := cgroupOf(listedPID); g != unit {
 		t.Errorf("program left in %s", g)
@@ -329,6 +339,9 @@ func TestPolicy(t *testing.T) {
 		{rules.Exclude, rules.List{r("!@firefox")}, -1},
 		{rules.Exclude, rules.List{r("a.com"), r("@firefox"), r("b.com @x")}, 1},
 		{rules.Exclude, rules.List{r("1.1.1.1"), r("!8.8.8.8")}, 2},
+		// firefox counts as x for a moment if x starts it.
+		{rules.Exclude, rules.List{r("@x"), r("!@firefox")}, -1},
+		{rules.Exclude, rules.List{r("1.1.1.1"), r("!@firefox")}, 2},
 		{rules.Include, rules.List{r("1.1.1.1")}, 1},
 		{rules.Include, rules.List{r("1.1.1.1"), r("!a.com"), r("!@x")}, 2},
 		// A new program could connect before it is recognized.

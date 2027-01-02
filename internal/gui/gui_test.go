@@ -272,6 +272,19 @@ func TestInteraction(t *testing.T) {
 	if c := u.command(); c.Op != ipc.OpEdit || !c.Rules[0].Except || c.Old.Except {
 		t.Errorf("editing: %+v", c)
 	}
+	// What is being edited must not end up in another profile.
+	u.v.editing = &first
+	u.v.set(s)
+	if u.v.editing == nil {
+		t.Error("an unrelated change ended the editing")
+	}
+	other := s
+	other.Config.Profile.Name = "Other"
+	u.v.set(other)
+	if u.v.editing != nil {
+		t.Error("still editing a rule of the previous profile")
+	}
+	u.v.set(s)
 
 	u.click("nav-settings")
 	u.click("trusted-only")

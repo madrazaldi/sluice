@@ -396,6 +396,14 @@ func TestHints(t *testing.T) {
 		{"!@firefox", "@/usr/bin/firefox", "contradicts"},
 		{"!@firefox", "", "no effect"},
 		{"8.8.8.8", "8.8.0.0/16", "already covered"},
+		{"example.com", "=example.com", ""},
+		{"=example.com", "example.com", "already covered"},
+		{"*.example.com", "x.example.com", ""},
+		{"*.example.com", "example.com", "already covered"},
+		{"a.example.com", "*.example.com", "already covered"},
+		{"example.com", "*.example.com", ""},
+		{"notexample.com", "example.com", ""},
+		{"8.8.0.0/16", "8.8.0.0/24", ""},
 	} {
 		l := parse(t, c.rule)
 		if c.rest != "" {

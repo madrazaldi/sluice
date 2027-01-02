@@ -516,6 +516,30 @@ func TestRace(t *testing.T) {
 	if _, err := race(t.Context(), ips[1:2], time.Millisecond, dial); err == nil || err.Error() != "refused" {
 		t.Errorf("want the error of the only address, got %v", err)
 	}
+	// Giving up closes what connects too late.
+	ctx, cancel := context.WithCancel(t.Context())
+	closed.Store(0)
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	if _, err := race(ctx, ips[:2], time.Millisecond, func(ctx context.Context, ip netip.Addr) (net.Conn, error) {
+		<-ctx.Done()
+		if ip == ips[0] {
+			return nil, ctx.Err()
+		}
+		time.Sleep(50 * time.Millisecond)
+		c, _ := net.Pipe()
+		return countClose{c, &closed}, nil
+	}); err == nil {
+		t.Error("connected after giving up")
+	}
+	for range 100 {
+		if closed.Load() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if closed.Load() != 1 {
+		t.Error("a late connection stays open")
+	}
 	a, b := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")
 	if got := alternate([]netip.Addr{ips[0], ips[1], a, b}); !slices.Equal(got, []netip.Addr{ips[0], a, ips[1], b}) {
 		t.Errorf("order: %v", got)

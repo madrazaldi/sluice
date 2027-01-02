@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -18,6 +19,16 @@ type pinger struct {
 	tun  int
 	ping func(ctx context.Context, ip netip.Addr, v6 bool, id, seq uint16, data []byte) error
 	busy chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+}
+
+// close makes sure that tun is not used any more.
+func (p *pinger) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 }
 
 // handle consumes echo requests, which the network stack would otherwise answer
@@ -49,7 +60,11 @@ func (p *pinger) handle(_ stack.TransportEndpointID, pkt *stack.PacketBuffer) bo
 		defer cancel()
 		ip, _ := netip.AddrFromSlice(dst.AsSlice())
 		if p.ping != nil && p.ping(ctx, ip, v6, id, seq, data) == nil && ctx.Err() == nil {
-			unix.Write(p.tun, echoReply(v6, dst, src, id, seq, data))
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !p.closed {
+				unix.Write(p.tun, echoReply(v6, dst, src, id, seq, data))
+			}
 		}
 	}()
 	return true

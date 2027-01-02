@@ -53,3 +53,9 @@ func TestUnitIsValid(t *testing.T) {
 		t.Errorf("%v: %s", err, out)
 	}
 }
+
+func TestEntryEscapes(t *testing.T) {
+	if got, want := entry(`/o p\a$b"c%d`), `Exec="/o p\\\\a\\$b\\"c%%d"`+"\n"; !strings.Contains(got, want) {
+		t.Errorf("%s; want %s", got, want)
+	}
+}

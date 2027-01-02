@@ -241,6 +241,9 @@ func (c *cli) run(cmd string) (int, error) {
 			return 1, err
 		}
 		v := s.Verified
+		if v == nil {
+			return 1, errors.New("the network or the exit node changed during the check; try again")
+		}
 		fmt.Fprintln(c.out, "as the system routes:", addressText(v.Exit))
 		fmt.Fprintln(c.out, "normal connection:   ", addressText(v.Direct))
 		if !v.OK() {

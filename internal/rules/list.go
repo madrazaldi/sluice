@@ -217,7 +217,9 @@ func (l List) Hint(r Rule) string {
 			return "" // depends on the app
 		}
 	}
-	s, err := Compile(Exclude, rest)
+	// Only rules that cover all of r matter. Compiling no others also keeps
+	// this fast for long lists.
+	s, err := Compile(Exclude, slices.DeleteFunc(rest, func(o Rule) bool { return o.App != "" || !covers(o.Site, r.Site) }))
 	if err != nil {
 		return ""
 	}
@@ -235,6 +237,24 @@ func (l List) Hint(r Rule) string {
 // inside r, so that removing r would change something.
 func (l List) between(r, w Rule) bool {
 	return slices.ContainsFunc(l, func(o Rule) bool { return o.Except && !o.Off && !o.Same(r) && !o.Same(w) && o.Site != "" })
+}
+
+// covers reports whether the site rule w matches everything that s does.
+func covers(w, s string) bool {
+	a, isNet := parseNet(w)
+	b, isNet2 := parseNet(s)
+	if isNet || isNet2 {
+		return isNet && isNet2 && a.Bits() <= b.Bits() && a.Contains(b.Addr())
+	}
+	if strings.HasPrefix(w, "=") {
+		return w == s
+	}
+	name, below := strings.CutPrefix(s, "*.")
+	name = strings.TrimPrefix(name, "=")
+	if base, ok := strings.CutPrefix(w, "*."); ok {
+		return strings.HasSuffix(name, "."+base) || (below && name == base)
+	}
+	return name == w || strings.HasSuffix(name, "."+w)
 }
 
 // probe returns a host that the rule's site matches.

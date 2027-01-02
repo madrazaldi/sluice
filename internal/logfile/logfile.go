@@ -2,6 +2,7 @@
 package logfile
 
 import (
+	"errors"
 	"os"
 	"sync"
 )
@@ -45,7 +46,9 @@ func (l *File) Write(b []byte) (int, error) {
 	defer l.mu.Unlock()
 	if l.size > 0 && l.size+int64(len(b)) > l.max {
 		old := l.f
-		if os.Rename(l.path, l.path+".old") == nil && l.open() == nil {
+		err := os.Rename(l.path, l.path+".old")
+		// It is missing if it could not be opened the last time.
+		if (err == nil || errors.Is(err, os.ErrNotExist)) && l.open() == nil {
 			old.Close()
 		}
 	}

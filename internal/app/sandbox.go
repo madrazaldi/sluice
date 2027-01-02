@@ -34,7 +34,8 @@ func (a *App) sandboxNetwork(p sandbox.Program) sandbox.Network {
 
 // host returns the name that the rules are applied to for an address. Sites
 // often share addresses. If one of the names belongs on the exit node, that one
-// counts, because nothing tells which of them the program wants.
+// counts, because nothing tells which of them the program wants. The same goes
+// for the address itself, if a rule for addresses keeps it on the exit node.
 func (s *session) host(ip netip.Addr) string {
 	s.mu.Lock()
 	names := s.names[ip.Unmap()]
@@ -45,6 +46,14 @@ func (s *session) host(ip netip.Addr) string {
 	for _, n := range names {
 		if !s.bypasses(n) {
 			return n
+		}
+	}
+	if s.follow {
+		d := s.app.proxy.Decide(ip.Unmap().String(), func() rules.App { return s.who })
+		if d.Rule != nil && !d.Bypass {
+			if _, ok := rules.Network(d.Rule.Site); ok {
+				return ip.Unmap().String()
+			}
 		}
 	}
 	return names[len(names)-1]

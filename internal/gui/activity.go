@@ -37,7 +37,11 @@ func (v *view) refreshActivity() {
 		defer cancel()
 		if list, err := v.be.Activity(ctx); err == nil {
 			slices.Reverse(list)
-			shirei.Post(func() { v.entries = list })
+			shirei.Post(func() {
+				if !v.frozen { // it may have been meanwhile
+					v.entries = list
+				}
+			})
 		}
 	}()
 }

@@ -11,6 +11,14 @@ func TestParseDesktop(t *testing.T) {
 	if !ok || a.Name != "Shell" || a.Rule == "" || !slices.Equal(a.Exec, []string{"sh", "-c", `echo "a b"`}) {
 		t.Errorf("%+v", a)
 	}
+	if got := splitExec("app --marker %% 100%% %U @@u"); !slices.Equal(got, []string{"app", "--marker", "%", "100%"}) {
+		t.Errorf("percent signs: %q", got)
+	}
+	for name, want := range map[string]bool{"python3.13": true, "bash": true, "java": true, "firefox": false, "pythonista": false} {
+		if runtimes.MatchString(name) != want {
+			t.Errorf("runtime %s: want %v", name, want)
+		}
+	}
 	if _, ok := parseDesktop("x", entry+"[Desktop Entry]\nNoDisplay=true\n"); ok {
 		t.Error("hidden entry is listed")
 	}

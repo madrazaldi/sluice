@@ -55,7 +55,7 @@
   <ul>
     <li>You keep using Tailscale to connect and to pick the exit node. sluice only reads its state.</li>
     <li>It is not a device in your tailnet, and needs no account.</li>
-    <li>It changes no routes, DNS or firewall rules, and needs no root. An optional helper on Linux covers apps that ignore the proxy settings.</li>
+    <li>It changes no routes, DNS or firewall rules, and needs no root. Only the optional helper on Linux, which covers apps that ignore the proxy settings, runs as root and adds packet rules while it is in use.</li>
     <li>If something fails, traffic stays on the exit node.</li>
   </ul>
 

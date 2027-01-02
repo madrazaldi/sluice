@@ -90,7 +90,8 @@ needs the `nft` command, systemd and Tailscale's default (kernel) networking.
 The helper does not see the names of sites, and it notices a new program only after a moment. So that
 nothing leaves the exit node by mistake, it does not act
 
-- in Exclude mode, while there is an exception for a site, like `!bank.com`;
+- in Exclude mode, while there is an exception for a site, like `!bank.com`, or apps are listed and there
+  is an exception for an app, like `!@firefox`;
 - in Include mode, while an app or a site is listed by name. Only IP rules work with it there.
 
 The settings and `sluice doctor` say so then. When sluice stops, for whatever reason, the helper undoes

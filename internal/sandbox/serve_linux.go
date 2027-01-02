@@ -120,10 +120,12 @@ func tcpipErr(what string, err tcpip.Error) error {
 type netstack struct {
 	*stack.Stack
 	cancel context.CancelFunc
+	pings  *pinger
 }
 
 func (n *netstack) Close() {
 	n.cancel()
+	n.pings.close()
 	n.RemoveNIC(nicID)
 	n.Stack.Close()
 }
@@ -160,7 +162,7 @@ func newStack(tun int, net Network) (*netstack, error) {
 		{Destination: header.IPv4EmptySubnet, NIC: nicID},
 		{Destination: header.IPv6EmptySubnet, NIC: nicID},
 	})
-	return &netstack{s, cancel}, nil
+	return &netstack{s, cancel, pings}, nil
 }
 
 func destination(id stack.TransportEndpointID) netip.AddrPort {

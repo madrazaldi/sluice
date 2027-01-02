@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -87,8 +88,12 @@ func parseDesktop(id, text string) (a App, ok bool) {
 	return a, true
 }
 
+// runtimes are programs that run others. A rule for one would apply to all of
+// those.
+var runtimes = regexp.MustCompile(`^(sh|bash|dash|zsh|fish|busybox|python|pypy|perl|ruby|node|nodejs|bun|deno|java|gjs|gjs-console|electron|mono|wine|wine64|lua|luajit|php|qml|tclsh|wish)[0-9.]*$`)
+
 // program returns the one that a command ends up running. That cannot be
-// told of wrapper scripts; the desktop then runs them in a unit named after the
+// told of scripts; the desktop then runs them in a unit named after the
 // entry's id, which is a rule as well.
 func program(id string, cmd []string) string {
 	for len(cmd) > 1 && (filepath.Base(cmd[0]) == "env" || strings.Contains(cmd[0], "=")) {
@@ -108,11 +113,7 @@ func program(id string, cmd []string) string {
 	defer f.Close()
 	head := make([]byte, 4)
 	f.Read(head)
-	switch filepath.Base(p) {
-	case "sh", "bash", "dash", "zsh", "busybox":
-		return id
-	}
-	if !bytes.Equal(head, []byte("\x7fELF")) {
+	if runtimes.MatchString(filepath.Base(p)) || !bytes.Equal(head, []byte("\x7fELF")) {
 		return id
 	}
 	return p
@@ -123,7 +124,7 @@ func splitExec(s string) (out []string) {
 	var cur strings.Builder
 	quoted, started := false, false
 	flush := func() {
-		if w := cur.String(); started && !(len(w) == 2 && w[0] == '%') && w != "@@" && w != "@@u" {
+		if w := cur.String(); started && (len(w) != 2 || w[0] != '%' || w == "%%") && w != "@@" && w != "@@u" {
 			out = append(out, strings.ReplaceAll(w, "%%", "%"))
 		}
 		cur.Reset()

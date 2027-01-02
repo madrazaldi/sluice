@@ -27,24 +27,48 @@ import (
 // traceURL answers with the address and country that a request came from.
 const traceURL = "https://one.one.one.one/cdn-cgi/trace"
 
+// traceURL4 is the same server, reached over IPv4.
+const traceURL4 = "https://1.1.1.1/cdn-cgi/trace"
+
 // verify asks a server on the internet where connections of both kinds come
 // from.
 func (a *App) verify() *ipc.Verification {
-	v := &ipc.Verification{}
-	var wg sync.WaitGroup
-	wg.Go(func() { v.Exit = address(a.proxy.System) })
-	wg.Go(func() { v.Direct = address(a.proxy.Bypass) })
-	wg.Wait()
+	a.mu.Lock()
+	before := a.state
+	a.mu.Unlock()
+	ask := func(url string) *ipc.Verification {
+		v := &ipc.Verification{}
+		var wg sync.WaitGroup
+		wg.Go(func() { v.Exit = address(a.proxy.System, url) })
+		wg.Go(func() { v.Direct = address(a.proxy.Bypass, url) })
+		wg.Wait()
+		return v
+	}
+	v := ask(traceURL)
+	if v.Exit.IP != "" && v.Direct.IP != "" && !v.Comparable() {
+		// An IPv4 and an IPv6 address always differ.
+		if again := ask(traceURL4); again.Exit.IP != "" && again.Direct.IP != "" {
+			v = again
+		}
+	}
 	v.Time = time.Now()
-	a.update(func(s *ipc.State) { s.Verified = v })
+	a.update(func(s *ipc.State) {
+		if s.Network != before.Network || s.Tailscale.Phase != before.Tailscale.Phase || s.Tailscale.Exit != before.Tailscale.Exit {
+			const changed = "the network or the exit node changed during the check"
+			v = &ipc.Verification{Time: v.Time, Exit: ipc.Address{Error: changed}, Direct: ipc.Address{Error: changed}}
+			s.Verified = nil
+			return
+		}
+		s.Verified = v
+	})
 	return v
 }
 
-func address(dial proxy.DialFunc) (out ipc.Address) {
+func address(dial proxy.DialFunc, url string) (out ipc.Address) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	fail := func(err error) ipc.Address { return ipc.Address{Error: reason(err)} }
-	req, err := http.NewRequestWithContext(ctx, "GET", traceURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return fail(err)
 	}

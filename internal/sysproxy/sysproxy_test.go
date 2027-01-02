@@ -87,10 +87,12 @@ func TestPartialFailure(t *testing.T) {
 	if err != nil {
 		t.Errorf("one working target is enough: %v", err)
 	}
+	failed := map[string]bool{}
 	for _, x := range report {
-		if (x.Error != "") != (x.Name == "a") || len(report) != 2 {
-			t.Errorf("report: %+v", report)
-		}
+		failed[x.Name] = x.Error != ""
+	}
+	if len(report) != 2 || len(failed) != 2 || !failed["a"] || failed["b"] {
+		t.Errorf("report: %+v", report)
 	}
 	f.fail["b"] = true
 	f.s["b"] = settings{"url": ""}

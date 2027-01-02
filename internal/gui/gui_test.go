@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"os"
@@ -35,6 +36,8 @@ import (
 type fakeBackend struct {
 	mu   sync.Mutex
 	done []ipc.Command
+	// tests are whether each test of a route was to connect.
+	tests []bool
 	// state, if set, makes commands succeed and settings change.
 	state *ipc.State
 }
@@ -57,7 +60,10 @@ func (f *fakeBackend) Do(c ipc.Command) (ipc.State, error) {
 }
 func (*fakeBackend) Apps(context.Context) (ipc.Apps, error)          { return ipc.Apps{}, errFake }
 func (*fakeBackend) Activity(context.Context) ([]proxy.Entry, error) { return nil, errFake }
-func (*fakeBackend) Test(context.Context, string, string, bool) (ipc.Route, error) {
+func (f *fakeBackend) Test(_ context.Context, _, _ string, try bool) (ipc.Route, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tests = append(f.tests, try)
 	return ipc.Route{}, errFake
 }
 func (*fakeBackend) Doctor(context.Context) ([]ipc.Check, error) { return nil, errFake }
@@ -877,7 +883,12 @@ func TestManualProxy(t *testing.T) {
 		if got := u.v.overview.diagram.direct.label.text.s; got != "By proxy only" {
 			t.Errorf("%s, by hand: the diagram says %q", mode, got)
 		}
-		s.Helper.Active = true
+		s.Warnings = []ipc.Warning{{Title: "x"}}
+		u.v.set(s)
+		if got := u.v.overview; got.headline.s != "Split tunneling works in part" || !strings.Contains(got.sub.s, s.ProxyAddr) {
+			t.Errorf("%s, by hand with a warning: %q, %q", mode, got.headline.s, got.sub.s)
+		}
+		s.Warnings, s.Helper.Active = nil, true
 		u.v.set(s)
 		if got := u.v.overview.headline.s; got != "Split tunneling is on" {
 			t.Errorf("%s, with the helper: %q", mode, got)
@@ -901,5 +912,89 @@ func TestPasteIntoLockedField(t *testing.T) {
 	e.TypedShortcut(&fyne.ShortcutPaste{Clipboard: c})
 	if e.Text != "before" {
 		t.Errorf("the text is %q", e.Text)
+	}
+}
+
+// TestNoSecondConnection checks that only the user connects to a site again.
+func TestNoSecondConnection(t *testing.T) {
+	for _, try := range []bool{true, false} {
+		be := &fakeBackend{}
+		u := open(t, be, false, width, height)
+		s := sample()
+		u.v.set(s)
+		p := u.v.overview
+		p.site.in.SetText("example.com")
+		p.test(try)
+		s.Enabled = false
+		u.v.set(s)
+		u.wait("the reply", func() bool { return !p.testing })
+		want := 2
+		if try {
+			want = 1
+		}
+		if be.mu.Lock(); len(be.tests) != want {
+			t.Errorf("connecting %v: %d requests", try, len(be.tests))
+		}
+		be.mu.Unlock()
+	}
+}
+
+// TestOutdatedRow checks that a switch that had the focus when the list changed
+// does nothing to the new one.
+func TestOutdatedRow(t *testing.T) {
+	be := &fakeBackend{}
+	u := open(t, be, false, width, height)
+	s := sample()
+	s.Include = rules.List{{Site: "example.com", Note: "another"}}
+	s.Exclude = rules.List{{Site: "first.example"}, {Site: "example.com", Except: true}}
+	u.v.set(s)
+	u.click("nav-rules")
+	quiet := func(what string) {
+		t.Helper()
+		for len(u.queue) > 0 {
+			(<-u.queue)()
+		}
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		if len(be.done) > 0 {
+			t.Errorf("%s: %+v", what, be.done)
+		}
+	}
+	o, _ := u.find("use-!example.com")
+	on := o.(*toggle)
+	u.w.Canvas().Focus(on)
+	other := s
+	other.Mode = rules.Include
+	u.v.set(other)
+	if u.w.Canvas().Focused() != nil {
+		t.Error("a switch that is gone has the focus")
+	}
+	on.Tapped(nil)
+	quiet("after the mode changed")
+
+	// Nor does one while the mode is changing.
+	u.v.set(s)
+	o, _ = u.find("use-first.example")
+	u.v.rules.switchMode(rules.Include)
+	if !o.(*toggle).off {
+		t.Error("the rules can be switched while the mode changes")
+	}
+	if c := u.command(); c.Op != ipc.OpMode {
+		t.Errorf("switching: %+v", c)
+	}
+}
+
+func TestManyRules(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	s := sample()
+	s.Exclude = nil
+	for i := range 2000 {
+		s.Exclude = append(s.Exclude, rules.Rule{Site: fmt.Sprintf("site%d.example", i), Off: true})
+	}
+	u.v.set(s)
+	start := time.Now()
+	u.click("nav-rules")
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("showing the rules took %v", d)
 	}
 }

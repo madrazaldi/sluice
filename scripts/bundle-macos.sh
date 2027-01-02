@@ -20,6 +20,9 @@ for file; do
 	shift
 done
 lipo -create -output "$app/Contents/MacOS/sluice-window" "$@"
+cp LICENSE "$app/Contents/Resources/LICENSE"
+cp internal/gui/assets/fonts/LICENSE "$app/Contents/Resources/LICENSE.inter"
+cp internal/gui/assets/icons/LICENSE "$app/Contents/Resources/LICENSE.lucide"
 go run ./scripts/icon "$iconset"
 iconutil -c icns -o "$app/Contents/Resources/sluice.icns" "$iconset"
 cat > "$app/Contents/Info.plist" <<PLIST

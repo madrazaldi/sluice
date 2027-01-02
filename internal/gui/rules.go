@@ -36,6 +36,8 @@ type rulesPage struct {
 	search *entry
 	list   *keyList
 	items  []ruleItem
+	rows   []*ruleRow      // all that the list has made
+	tall   map[int]float32 // the heights that were set, by position
 	empty  *fyne.Container
 	none   *text
 
@@ -166,6 +168,7 @@ func (p *rulesPage) switchMode(m rules.Mode) {
 	// The rules shown are still those of the previous mode until the reply.
 	p.switching = true
 	p.buttons()
+	p.fill()
 	p.do(ipc.Command{Op: ipc.OpMode, Mode: m}, func(err string) {
 		p.switching = false
 		p.setErr(err)
@@ -352,10 +355,26 @@ func (p *rulesPage) fill() {
 	p.tools.Hidden = len(list) == 0
 	p.empty.Hidden = len(list) > 0
 	p.none.Hidden = len(list) == 0 || len(p.items) > 0
+	// Fyne refreshes the list for each height that changes.
 	for i, it := range p.items {
-		p.list.SetItemHeight(i, p.height(it))
+		h, set := p.tall[i]
+		if !set {
+			h = ruleHeight
+		}
+		if now := p.height(it); now != h {
+			if p.tall == nil {
+				p.tall = map[int]float32{}
+			}
+			p.tall[i] = now
+			p.list.SetItemHeight(i, now)
+		}
 	}
 	p.list.Refresh()
+	for _, r := range p.rows {
+		if !r.current() {
+			r.unfocus()
+		}
+	}
 }
 
 func ruleCount(n int) string {
@@ -372,7 +391,7 @@ func (p *rulesPage) height(it ruleItem) float32 {
 	case p.hint(it.rule) != "":
 		return 70
 	}
-	return 52
+	return ruleHeight
 }
 
 // hint is List.Hint for the current list, which takes too long for every frame.
@@ -390,6 +409,8 @@ func (p *rulesPage) hint(r rules.Rule) string {
 	}
 	return h
 }
+
+const ruleHeight = 52 // without a hint
 
 // ruleRow shows a rule or the head of a group. The list reuses rows.
 type ruleRow struct {
@@ -414,19 +435,22 @@ type ruleRow struct {
 
 func newRuleRow(p *rulesPage) *ruleRow {
 	r := &ruleRow{p: p}
+	p.rows = append(p.rows, r)
 	r.tile = newTile("globe", 32, neutral)
 	r.title = newText("", 14, colText, medium, ellipsis)
 	r.sub = newText("", 12, colMuted, regular, ellipsis)
 	r.hint = newText("", 12, colWarn, regular, ellipsis)
 	r.except = newPill("Exception", warning)
-	r.edit = iconButton("", "pencil", "", ghost, func() { p.edit(r.it.rule) })
+	r.edit = iconButton("", "pencil", "", ghost, func() { r.act(func() { p.edit(r.it.rule) }) })
 	r.remove = iconButton("", "trash-2", "", ghostDanger, func() {
-		p.remove(rules.List{r.it.rule}, ipc.Command{Op: ipc.OpRemove, Mode: p.s.Mode, Rules: rules.List{r.it.rule}})
+		r.act(func() {
+			p.remove(rules.List{r.it.rule}, ipc.Command{Op: ipc.OpRemove, Mode: p.s.Mode, Rules: rules.List{r.it.rule}})
+		})
 	})
 	r.on = newToggle("", "", func(on bool) {
 		old, next := r.it.rule, r.it.rule
 		next.Off = !on
-		p.run(ipc.Command{Op: ipc.OpEdit, Mode: p.s.Mode, Old: &old, Rules: rules.List{next}})
+		r.act(func() { p.run(ipc.Command{Op: ipc.OpEdit, Mode: p.s.Mode, Old: &old, Rules: rules.List{next}}) })
 	})
 	r.on.scale = .85
 	r.rule = inset(14, 0, row(12, r.tile.Container, grow(col(0, r.title, r.sub, r.hint)), r.except.Container,
@@ -435,10 +459,12 @@ func newRuleRow(p *rulesPage) *ruleRow {
 	r.name = newText("", 13, colText, semibold, ellipsis)
 	r.size = newText("", 12, colMuted, regular, oneLine)
 	r.removeAll = iconButton("", "trash-2", "", ghostDanger, func() {
-		p.remove(r.it.group, ipc.Command{Op: ipc.OpRemoveGroup, Mode: p.s.Mode, Name: r.it.rule.Group})
+		r.act(func() {
+			p.remove(r.it.group, ipc.Command{Op: ipc.OpRemoveGroup, Mode: p.s.Mode, Name: r.it.rule.Group})
+		})
 	})
 	r.allOn = newToggle("", "", func(on bool) {
-		p.run(ipc.Command{Op: ipc.OpGroup, Mode: p.s.Mode, Name: r.it.rule.Group, Enabled: on})
+		r.act(func() { p.run(ipc.Command{Op: ipc.OpGroup, Mode: p.s.Mode, Name: r.it.rule.Group, Enabled: on}) })
 	})
 	r.allOn.scale = .85
 	r.head = onTop(newBox(colNeutral, colNone, 8), inset(14, 0, row(12, grow(r.name), r.size, r.removeAll, r.allOn)))
@@ -447,7 +473,39 @@ func newRuleRow(p *rulesPage) *ruleRow {
 	return r
 }
 
-func (r *ruleRow) MinSize() fyne.Size { return fyne.NewSize(200, 52) }
+func (r *ruleRow) MinSize() fyne.Size { return fyne.NewSize(200, ruleHeight) }
+
+// current reports whether the row can act on what it shows. A row that is no
+// longer on screen can still have the focus, and show a rule of another list.
+func (r *ruleRow) current() bool {
+	p := r.p
+	if p.switching {
+		return false
+	}
+	want := r.it.group
+	if want == nil {
+		want = rules.List{r.it.rule}
+	}
+	list := p.s.List()
+	return !slices.ContainsFunc(want, func(x rules.Rule) bool { return !slices.Contains(list, x) })
+}
+
+func (r *ruleRow) unfocus() {
+	c := r.p.win.Canvas()
+	switch c.Focused() {
+	case r.edit, r.remove, r.on, r.removeAll, r.allOn:
+		c.Unfocus()
+	}
+}
+
+// act runs do, unless the row is outdated.
+func (r *ruleRow) act(do func()) {
+	if r.current() {
+		do()
+	} else {
+		r.p.view.render() // also turns the switch back
+	}
+}
 
 func (r *ruleRow) CreateRenderer() fyne.WidgetRenderer {
 	return widget.NewSimpleRenderer(onTop(r.line, r.rule, r.head))
@@ -455,6 +513,9 @@ func (r *ruleRow) CreateRenderer() fyne.WidgetRenderer {
 
 func (r *ruleRow) set(it ruleItem) {
 	reused := !r.it.rule.Same(it.rule) || r.it.rule.Group != it.rule.Group
+	if reused {
+		r.unfocus() // or the next key would be for another rule
+	}
 	r.it = it
 	p, x := r.p, it.rule
 	sync := func(t *toggle, on bool) {

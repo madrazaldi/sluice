@@ -29,6 +29,8 @@ app:
 install-linux: build
 	install -D $(OUT) $(HOME)/.local/bin/sluice
 	install -D $(dir $(OUT))sluice-window $(HOME)/.local/bin/sluice-window
+	install -Dm644 internal/gui/assets/fonts/LICENSE $(HOME)/.local/share/licenses/sluice/LICENSE.inter
+	install -Dm644 internal/gui/assets/icons/LICENSE $(HOME)/.local/share/licenses/sluice/LICENSE.lucide
 	mkdir -p $(HOME)/.local/share/icons/hicolor/256x256/apps $(HOME)/.local/share/applications
 	go run ./scripts/icon $(HOME)/.local/share/icons/hicolor/256x256/apps/sluice.png
 	sed 's|^Exec=.*|Exec=$(HOME)/.local/bin/sluice|' packaging/sluice.desktop > $(HOME)/.local/share/applications/sluice.desktop

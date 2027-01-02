@@ -202,12 +202,14 @@ func (p *overviewPage) headlines() (head, sub, pic string, t tone) {
 	if s.Mode == rules.Include {
 		sub = includes(s)
 	}
+	if byHand(s) {
+		sub = "sluice leaves the system proxy settings alone. Everything uses the exit node, except apps that you point at " + s.ProxyAddr + ", which follow your rules."
+	}
 	if !ok {
 		return "Split tunneling works in part", sub, "triangle-alert", warning
 	}
 	if byHand(s) {
-		return "Only apps that use the proxy are split",
-			"sluice leaves the system proxy settings alone. Everything uses the exit node, except apps that you point at " + s.ProxyAddr + ", which follow your rules.", "route", neutral
+		return "Only apps that use the proxy are split", sub, "route", neutral
 	}
 	return "Split tunneling is on", sub, "route", around
 }
@@ -340,7 +342,13 @@ func (p *overviewPage) test(try bool) {
 			p.testButtons()
 			if test != p.tests {
 				if target == p.site.value() && app == p.app.value() {
-					p.test(try) // only the routing changed
+					// Only the routing changed. To connect again, maybe another
+					// way now, is up to the user.
+					if try {
+						p.toastWith("info", "The routing changed. Try connecting again.", nil)
+					} else {
+						p.test(false)
+					}
 				}
 				p.view.render()
 				return

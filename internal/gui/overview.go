@@ -120,7 +120,8 @@ func (p *overviewPage) render() {
 	p.hintRow.Hide()
 	p.renderNotices()
 
-	p.pause.Hidden = !s.Enabled || !s.Splitting() && s.PausedUntil == nil // nothing to pause
+	// Pausing ahead is fine, but not while nothing would change even with an exit node.
+	p.pause.Hidden = !s.Enabled || s.PausedUntil == nil && (s.Untrusted || s.Idle || s.Tailscale.Phase == tailnet.Unavailable)
 	if s.PausedUntil != nil {
 		p.pause.set("play", "Resume")
 	} else {
@@ -204,8 +205,15 @@ func (p *overviewPage) headlines() (head, sub, pic string, t tone) {
 	if !ok {
 		return "Split tunneling works in part", sub, "triangle-alert", warning
 	}
+	if byHand(s) {
+		return "Only apps that use the proxy are split",
+			"sluice leaves the system proxy settings alone. Everything uses the exit node, except apps that you point at " + s.ProxyAddr + ", which follow your rules.", "route", neutral
+	}
 	return "Split tunneling is on", sub, "route", around
 }
+
+// byHand reports whether only programs that the user points at sluice reach it.
+func byHand(s *ipc.State) bool { return !s.SystemProxy.Managed && !s.Helper.Active }
 
 // includes says what uses the exit node in Include mode.
 func includes(s *ipc.State) string {
@@ -331,6 +339,9 @@ func (p *overviewPage) test(try bool) {
 			p.testing = false
 			p.testButtons()
 			if test != p.tests {
+				if target == p.site.value() && app == p.app.value() {
+					p.test(try) // only the routing changed
+				}
 				p.view.render()
 				return
 			}

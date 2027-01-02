@@ -443,6 +443,23 @@ func (d *dialog) fail(err string) {
 	d.body.ScrollToTop()
 }
 
+// clear drops the error when the content changes.
+func (d *dialog) clear() {
+	if d.err.s != "" {
+		d.err.set("")
+		d.Refresh()
+	}
+}
+
+// failed shows why saving a dialog did not work, even if it was closed meanwhile.
+func (v *view) failed(d *dialog, err string) {
+	if slices.Contains(v.dialogs, d) {
+		d.fail(err)
+	} else {
+		v.setErr(err)
+	}
+}
+
 // lock turns controls off while a command with their content is running.
 func lock(on bool, controls ...fyne.Disableable) {
 	for _, c := range controls {

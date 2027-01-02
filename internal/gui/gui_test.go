@@ -260,6 +260,8 @@ func TestRender(t *testing.T) {
 	idle.Idle, idle.Exclude, idle.Verified, idle.Welcomed = true, rules.List{}, nil, false
 	offers := sample()
 	offers.Tailscale = tailnet.Status{Phase: tailnet.NoExit, OffersExit: true}
+	manual := sample()
+	manual.SystemProxy = ipc.SystemProxy{}
 	disconnected := offers
 	disconnected.Tailscale = tailnet.Status{Phase: tailnet.Disconnected}
 	missing := offers
@@ -317,6 +319,7 @@ func TestRender(t *testing.T) {
 		"toast": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
 			u.v.toast("Removed "+entries()[2].Host+entries()[2].Host, func() {})
 		}},
+		"manual":       {s: manual, w: minWidth, h: minHeight},
 		"disconnected": {s: disconnected},
 		"rules-error": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
 			u.v.rules.paste()
@@ -852,5 +855,51 @@ func TestImport(t *testing.T) {
 	})
 	if said != "Imported 2 profiles" {
 		t.Errorf("it says %q", said)
+	}
+}
+
+// TestManualProxy checks that the window does not claim to split what nobody
+// sends to sluice.
+func TestManualProxy(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	for _, mode := range []rules.Mode{rules.Exclude, rules.Include} {
+		s := sample()
+		s.Mode, s.Include = mode, rules.List{{Site: "example.com"}}
+		u.v.set(s)
+		if got := u.v.overview.headline.s; got != "Split tunneling is on" {
+			t.Errorf("%s: %q", mode, got)
+		}
+		s.SystemProxy = ipc.SystemProxy{}
+		u.v.set(s)
+		if got := u.v.overview; got.headline.s == "Split tunneling is on" || !strings.Contains(got.sub.s, s.ProxyAddr) {
+			t.Errorf("%s, by hand: %q, %q", mode, got.headline.s, got.sub.s)
+		}
+		if got := u.v.overview.diagram.direct.label.text.s; got != "By proxy only" {
+			t.Errorf("%s, by hand: the diagram says %q", mode, got)
+		}
+		s.Helper.Active = true
+		u.v.set(s)
+		if got := u.v.overview.headline.s; got != "Split tunneling is on" {
+			t.Errorf("%s, with the helper: %q", mode, got)
+		}
+	}
+	s := sample()
+	s.Tailscale = tailnet.Status{Phase: tailnet.NoExit}
+	u.v.set(s)
+	if u.gone("pause") {
+		t.Error("cannot pause before the exit node is on")
+	}
+}
+
+func TestPasteIntoLockedField(t *testing.T) {
+	test.NewTempApp(t)
+	e := newEntry("x", "")
+	e.SetText("before")
+	c := test.NewClipboard()
+	c.SetContent("more")
+	e.Disable()
+	e.TypedShortcut(&fyne.ShortcutPaste{Clipboard: c})
+	if e.Text != "before" {
+		t.Errorf("the text is %q", e.Text)
 	}
 }

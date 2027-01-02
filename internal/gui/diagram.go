@@ -223,6 +223,8 @@ func (d *diagram) set(s *ipc.State) {
 	case !on:
 		exit, direct = direct, exit
 	case !s.Splitting():
+	case byHand(s):
+		exit, direct = rest, "By proxy only"
 	case s.Mode == rules.Include:
 		exit, direct = list, rest
 	default:

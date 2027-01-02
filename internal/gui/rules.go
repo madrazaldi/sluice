@@ -258,7 +258,7 @@ func (p *rulesPage) paste() {
 			d.close()
 			return
 		}
-		d.fail(err)
+		p.failed(d, err)
 	}
 	add = newButton("paste-add", "", "Add", primary, func() {
 		profiles, list, err := config.ParseImport(in.Text)
@@ -288,6 +288,11 @@ func (p *rulesPage) paste() {
 	d = p.openDialog("Paste or import", 520, false, col(12,
 		caption("Sites separated by spaces, commas or lines, or a backup of your rules."), in),
 		buttons(add, newButton("paste-cancel", "", "Cancel", secondary, func() { d.close() })))
+	add.setOff(true)
+	in.OnChanged = func(s string) {
+		add.setOff(strings.TrimSpace(s) == "")
+		d.clear()
+	}
 	d.list = true
 	p.win.Canvas().Focus(in)
 }
@@ -573,7 +578,7 @@ func (p *rulesPage) edit(old rules.Rule) {
 				d.close()
 				return
 			}
-			d.fail(err)
+			p.failed(d, err)
 		})
 	}
 	ok = newButton("edit-save", "", "Save", primary, save)
@@ -589,6 +594,7 @@ func (p *rulesPage) edit(old rules.Rule) {
 	), buttons(ok, newButton("edit-cancel", "", "Cancel", secondary, func() { d.close() })))
 	for _, f := range []*field{site, app, note, group} {
 		f.in.OnSubmitted = func(string) { save() }
+		f.changed = d.clear
 	}
 	d.list = true
 	site.in.CursorColumn = len([]rune(old.Site))

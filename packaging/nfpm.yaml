@@ -9,7 +9,7 @@ description: |
   Split tunneling for Tailscale exit nodes.
   Chosen apps and sites go around the exit node, or are the only ones to use it.
 homepage: https://github.com/madrazaldi/sluice
-license: MIT
+license: MIT AND OFL-1.1 AND ISC
 suggests:
   - nftables
 # Only the window needs these, so that servers can do without them. On arm64, it

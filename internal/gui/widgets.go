@@ -820,6 +820,14 @@ func (e *entry) TypedKey(k *fyne.KeyEvent) {
 	e.Entry.TypedKey(k)
 }
 
+// TypedShortcut keeps Fyne from pasting into a field that is off.
+func (e *entry) TypedShortcut(s fyne.Shortcut) {
+	if _, reads := s.(*fyne.ShortcutCopy); e.Disabled() && !reads {
+		return
+	}
+	e.Entry.TypedShortcut(s)
+}
+
 // newSearch is a field that filters a list while typing.
 func newSearch(name, placeholder string, changed func(string)) *entry {
 	e := newEntry(name, placeholder)

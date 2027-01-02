@@ -36,13 +36,16 @@ type rulesPage struct {
 	search *entry
 	list   *keyList
 	items  []ruleItem
-	rows   []*ruleRow      // all that the list has made
 	tall   map[int]float32 // the heights that were set, by position
 	empty  *fyne.Container
 	none   *text
 
-	hints map[string]string // by rule, for hinted
-	of    rules.List
+	// What the rows show. Each fill makes those outdated that it does not use.
+	fills   int
+	of      rules.List
+	mode    rules.Mode
+	profile string
+	hints   map[string]string // by rule, for hinted
 }
 
 // ruleItem is a row of the list: a rule, or the head of a group.
@@ -315,6 +318,8 @@ func (p *rulesPage) fill() {
 	if !slices.Equal(list, p.of) {
 		p.of, p.hints = list, nil
 	}
+	p.fills++
+	p.mode, p.profile = p.s.Mode, p.s.Title()
 	q := strings.ToLower(strings.TrimSpace(p.search.Text))
 	match := func(r rules.Rule) bool {
 		name := ""
@@ -370,10 +375,9 @@ func (p *rulesPage) fill() {
 		}
 	}
 	p.list.Refresh()
-	for _, r := range p.rows {
-		if !r.current() {
-			r.unfocus()
-		}
+	c := p.win.Canvas()
+	if f, ok := c.Focused().(interface{ gone() bool }); ok && f.gone() {
+		c.Unfocus()
 	}
 }
 
@@ -417,6 +421,8 @@ type ruleRow struct {
 	widget.BaseWidget
 	p  *rulesPage
 	it ruleItem
+	// fills is the fill that it is from.
+	fills int
 
 	line             *fyne.Container // to the row above
 	rule             *fyne.Container
@@ -435,7 +441,6 @@ type ruleRow struct {
 
 func newRuleRow(p *rulesPage) *ruleRow {
 	r := &ruleRow{p: p}
-	p.rows = append(p.rows, r)
 	r.tile = newTile("globe", 32, neutral)
 	r.title = newText("", 14, colText, medium, ellipsis)
 	r.sub = newText("", 12, colMuted, regular, ellipsis)
@@ -468,6 +473,11 @@ func newRuleRow(p *rulesPage) *ruleRow {
 	})
 	r.allOn.scale = .85
 	r.head = onTop(newBox(colNeutral, colNone, 8), inset(14, 0, row(12, grow(r.name), r.size, r.removeAll, r.allOn)))
+	outdated := func() bool { return !r.current() }
+	for _, b := range []*button{r.edit, r.remove, r.removeAll} {
+		b.outdated = outdated
+	}
+	r.on.outdated, r.allOn.outdated = outdated, outdated
 	r.line = container.New(betweenLayout{}, newBox(colBorder, colNone, 0))
 	r.ExtendBaseWidget(r)
 	return r
@@ -476,18 +486,11 @@ func newRuleRow(p *rulesPage) *ruleRow {
 func (r *ruleRow) MinSize() fyne.Size { return fyne.NewSize(200, ruleHeight) }
 
 // current reports whether the row can act on what it shows. A row that is no
-// longer on screen can still have the focus, and show a rule of another list.
+// longer on screen can still have the focus, and show a rule of another list, or
+// a group that has changed.
 func (r *ruleRow) current() bool {
 	p := r.p
-	if p.switching {
-		return false
-	}
-	want := r.it.group
-	if want == nil {
-		want = rules.List{r.it.rule}
-	}
-	list := p.s.List()
-	return !slices.ContainsFunc(want, func(x rules.Rule) bool { return !slices.Contains(list, x) })
+	return !p.switching && r.fills == p.fills && p.mode == p.s.Mode && p.profile == p.s.Title() && slices.Equal(p.of, p.s.List())
 }
 
 func (r *ruleRow) unfocus() {
@@ -516,7 +519,7 @@ func (r *ruleRow) set(it ruleItem) {
 	if reused {
 		r.unfocus() // or the next key would be for another rule
 	}
-	r.it = it
+	r.it, r.fills = it, r.p.fills
 	p, x := r.p, it.rule
 	sync := func(t *toggle, on bool) {
 		t.setOff(p.switching)

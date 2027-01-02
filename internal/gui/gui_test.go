@@ -972,6 +972,35 @@ func TestOutdatedRow(t *testing.T) {
 	on.Tapped(nil)
 	quiet("after the mode changed")
 
+	// Not even if the same rule is in the other list.
+	group := func(sites ...string) (out rules.List) {
+		for _, s := range sites {
+			out = append(out, rules.Rule{Site: s, Group: "G"})
+		}
+		return out
+	}
+	// The new list is shorter, so that the rows are not used again.
+	s.Exclude = nil
+	for i := range 6 {
+		s.Exclude = append(s.Exclude, rules.Rule{Site: fmt.Sprintf("%d.example", i)})
+	}
+	s.Exclude = append(s.Exclude, rules.Rule{Site: "first.example"})
+	s.Exclude, s.Include = append(s.Exclude, group("a.example", "b.example")...), append(rules.List{{Site: "first.example"}}, group("a.example", "b.example", "c.example")...)
+	for _, name := range []string{"remove-first.example", "remove-group-g"} {
+		u.v.set(s)
+		o, _ := u.find(name)
+		b := o.(*button)
+		u.w.Canvas().Focus(b)
+		other = s
+		other.Mode = rules.Include
+		u.v.set(other)
+		if u.w.Canvas().Focused() != nil {
+			t.Errorf("%s still has the focus", name)
+		}
+		b.Tapped(nil)
+		quiet(name)
+	}
+
 	// Nor does one while the mode is changing.
 	u.v.set(s)
 	o, _ = u.find("use-first.example")

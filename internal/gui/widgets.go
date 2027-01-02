@@ -374,9 +374,13 @@ type pressable struct {
 	focused         bool
 	tap             func()
 	update          func()
+	outdated        func() bool // for those in rows that are reused
 }
 
 func (p *pressable) tag() string { return p.name }
+
+// gone reports whether the control is about something that is no longer shown.
+func (p *pressable) gone() bool { return p.outdated != nil && p.outdated() }
 
 func (p *pressable) changed() {
 	if p.update != nil {

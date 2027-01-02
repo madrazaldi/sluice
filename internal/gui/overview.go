@@ -202,6 +202,9 @@ func (p *overviewPage) headlines() (head, sub, pic string, t tone) {
 	if s.Mode == rules.Include {
 		sub = includes(s)
 	}
+	if !s.SystemProxy.Managed && s.Mode == rules.Exclude { // the helper does not know sites
+		sub = "Everything uses the exit node, except the apps and IP addresses you list. Listed sites only count in apps that you point at " + s.ProxyAddr + "."
+	}
 	if byHand(s) {
 		sub = "sluice leaves the system proxy settings alone. Everything uses the exit node, except apps that you point at " + s.ProxyAddr + ", which follow your rules."
 	}

@@ -893,6 +893,9 @@ func TestManualProxy(t *testing.T) {
 		if got := u.v.overview.headline.s; got != "Split tunneling is on" {
 			t.Errorf("%s, with the helper: %q", mode, got)
 		}
+		if got := u.v.overview.sub.s; strings.Contains(got, "Listed sites only count") != (mode == rules.Exclude) {
+			t.Errorf("%s, with the helper: %q", mode, got)
+		}
 	}
 	s := sample()
 	s.Tailscale = tailnet.Status{Phase: tailnet.NoExit}

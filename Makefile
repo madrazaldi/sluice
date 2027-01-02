@@ -5,9 +5,10 @@ LDFLAGS = -s -w $(if $(VERSION),-X github.com/madrazaldi/sluice/internal/version
 
 .PHONY: build test cross app install-linux
 
+# On a Mac, sluice needs cgo for the menu bar icon; elsewhere it is static.
 # The window needs cgo and, on Linux, the packages listed in the README.
 build:
-	go build -trimpath -ldflags="$(LDFLAGS)" -o $(OUT) ./cmd/sluice
+	$(if $(filter darwin,$(shell go env GOOS)),,CGO_ENABLED=0) go build -trimpath -ldflags="$(LDFLAGS)" -o $(OUT) ./cmd/sluice
 	CGO_ENABLED=1 go build -trimpath -ldflags="$(LDFLAGS)" -o $(dir $(OUT))sluice-window ./cmd/sluice-window
 
 test:

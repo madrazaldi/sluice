@@ -2,7 +2,7 @@ package gui
 
 import (
 	"cmp"
-	"fmt"
+	"strings"
 
 	"github.com/madrazaldi/sluice/internal/ipc"
 	"github.com/madrazaldi/sluice/internal/rules"
@@ -42,7 +42,7 @@ type way struct {
 func newWay(name, pic string, t tone, up bool) *way {
 	w := &way{tone: t, pic: pic, wire: newWire(up), label: newPill("", t), box: newBox(colCard, colBorder, 11),
 		tile: newTile(pic, 36, t), name: newText(name, 14, colText, semibold, ellipsis),
-		detail: newText("", 12, colMuted, regular, ellipsis), ip: newText("", 13, colText, medium, ellipsis), land: newPill("", neutral)}
+		detail: newText("", 12, colMuted, regular, wrapped), ip: newText("", 13, colText, medium, wrapped), land: newPill("", neutral)}
 	w.card = onTop(w.box, inset(13, 11, row(12, w.tile.Container, grow(col(1, row(8, grow(w.name), w.land.Container), w.detail, w.ip)))))
 	return w
 }
@@ -57,27 +57,36 @@ func newDiagram() *diagram {
 }
 
 const (
-	wayHeight     = 84
-	diagramHeight = 2*wayHeight + 20
-	deviceWidth   = 92
+	wayHeight   = 84 // at least
+	wayGap      = 20
+	deviceWidth = 92
 )
 
 type diagramLayout struct{}
 
-func (diagramLayout) heightFor([]fyne.CanvasObject, float32) float32 { return diagramHeight }
-func (diagramLayout) MinSize([]fyne.CanvasObject) fyne.Size {
-	return fyne.NewSize(360, diagramHeight)
+// cards returns the size of a card.
+func (diagramLayout) cards(o []fyne.CanvasObject, w float32) (float32, float32) {
+	cw := min(max(w*.46, 250), 330)
+	return cw, max(wayHeight, heightOf(o[3], cw), heightOf(o[4], cw))
 }
-func (diagramLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
-	cards := min(max(s.Width*.46, 250), 330)
+
+func (l diagramLayout) heightFor(o []fyne.CanvasObject, w float32) float32 {
+	_, h := l.cards(o, w)
+	return 2*h + wayGap
+}
+func (l diagramLayout) MinSize(o []fyne.CanvasObject) fyne.Size {
+	return fyne.NewSize(360, l.heightFor(o, 360))
+}
+func (l diagramLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
+	cards, high := l.cards(o, s.Width)
 	wires := s.Width - deviceWidth - cards
 	mid := s.Height / 2
 	// The device's icon, not its caption, is level with the middle.
 	place(o[2], 0, mid-29, deviceWidth, heightOf(o[2], deviceWidth))
-	place(o[3], s.Width-cards, 0, cards, wayHeight)
-	place(o[4], s.Width-cards, s.Height-wayHeight, cards, wayHeight)
+	place(o[3], s.Width-cards, 0, cards, high)
+	place(o[4], s.Width-cards, s.Height-high, cards, high)
 	start := float32(deviceWidth) - 12
-	top := float32(wayHeight) / 2
+	top := high / 2
 	place(o[0], start, top-4, wires+12, mid-top+8)
 	place(o[1], start, mid-4, wires+12, mid-top+8)
 	for i := range 2 {
@@ -171,14 +180,29 @@ func (w *way) show(label, detail string, used bool, a *ipc.Address) {
 	switch {
 	case a == nil:
 	case a.Error != "":
+		w.wire.paint(colDanger, 2)
 		w.ip.paint(colDanger)
 		w.ip.set(a.Error)
 	default:
 		w.ip.paint(colText)
-		w.ip.set(a.IP)
+		w.ip.set(splitIP(a.IP))
 		w.land.set(a.Country, neutral)
 		w.land.Hidden = a.Country == ""
 	}
+}
+
+// fail marks the way as not working.
+func (w *way) fail(label string) {
+	w.wire.paint(colDanger, 2)
+	w.label.set(label, danger)
+}
+
+// splitIP breaks a long IPv6 address in the middle.
+func splitIP(ip string) string {
+	if parts := strings.Split(ip, ":"); len(ip) > 24 && len(parts) > 4 {
+		return strings.Join(parts[:4], ":") + ":\n" + strings.Join(parts[4:], ":")
+	}
+	return ip
 }
 
 func (d *diagram) set(s *ipc.State) {
@@ -193,10 +217,7 @@ func (d *diagram) set(s *ipc.State) {
 			listed++
 		}
 	}
-	rest, list := "Everything else", fmt.Sprintf("%d rules", listed)
-	if listed == 1 {
-		list = "1 rule"
-	}
+	rest, list := "Everything else", ruleCount(listed)
 	exit, direct := "Everything", "Not used"
 	switch {
 	case !on:
@@ -213,8 +234,14 @@ func (d *diagram) set(s *ipc.State) {
 	}
 	d.exit.show(exit, place, on, exitIP)
 	d.direct.show(direct, cmp.Or(s.Network.Name, "This network"), !on || s.Splitting(), directIP)
-	if s.Splitting() && s.Problem != "" {
-		d.direct.wire.paint(colDanger, 2)
-		d.direct.label.set("Blocked", danger)
+	switch {
+	case !s.Splitting():
+	case s.Problem != "":
+		d.direct.fail("Blocked")
+	case s.SystemProxy.Error != "":
+		d.direct.fail("Not applied")
+	}
+	if on && s.Tailscale.Offline {
+		d.exit.fail("Not responding")
 	}
 }

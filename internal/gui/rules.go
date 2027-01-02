@@ -34,12 +34,10 @@ type rulesPage struct {
 	tools  *fyne.Container
 	count  *text
 	search *entry
-	list   *widget.List
+	list   *keyList
 	items  []ruleItem
 	empty  *fyne.Container
 	none   *text
-
-	editing *dialog // the editor, if it is open
 
 	hints map[string]string // by rule, for hinted
 	of    rules.List
@@ -56,17 +54,19 @@ type modeCard struct {
 	radio *fyne.Container
 	dot   *box
 	ring  *box
+	tone  tone
+	text  *text
 }
 
 func (p *rulesPage) build() fyne.CanvasObject {
 	p.modes = map[rules.Mode]*modeCard{}
-	modes := row(12, grow(p.modeCard(rules.Exclude, "Exclude", "Everything uses the exit node, except what is listed.")),
-		grow(p.modeCard(rules.Include, "Include", "Only what is listed uses the exit node.")))
+	modes := row(12, grow(p.modeCard(rules.Exclude, "Exclude", "Everything except your list uses the exit node.", around)),
+		grow(p.modeCard(rules.Include, "Include", "", through)))
 	modes.Layout = rowLayout{gap: 12, stretch: true}
 
-	p.entry = newField("entry", "example.com, 203.0.113.0/24 or @firefox")
+	p.entry = newField("entry", "example.com or @firefox")
 	p.entry.in.OnSubmitted = func(string) { p.submit() }
-	p.entry.in.OnChanged = func(string) { p.entry.fail(""); p.buttons() }
+	p.entry.changed = p.buttons
 	p.add = newButton("add", "plus", "Add", primary, p.submit)
 	p.app = newButton("apps", "app-window", "App", secondary, p.addApp)
 	p.preset = newButton("presets", "blocks", "Service", secondary, p.addPreset)
@@ -76,11 +76,10 @@ func (p *rulesPage) build() fyne.CanvasObject {
 	adder.Layout = rowLayout{gap: 8, top: true}
 
 	p.count = newText("", 13, colMuted, medium, oneLine)
-	p.search = newEntry("search", "Search rules")
-	p.search.OnChanged = func(string) { p.fill() }
+	p.search = newSearch("search", "Search rules", func(string) { p.fill() })
 	p.tools = row(12, grow(p.count), fixed(230, 0, p.search))
 
-	p.list = widget.NewList(
+	p.list = newList(
 		func() int { return len(p.items) },
 		func() fyne.CanvasObject { return newRuleRow(p) },
 		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*ruleRow).set(p.items[i]) },
@@ -97,20 +96,20 @@ func (p *rulesPage) build() fyne.CanvasObject {
 		center(newText("Nothing listed yet", 15, colText, semibold, oneLine)),
 		center(newText("Add a site, an app, or all sites of a service above.", 13, colMuted, regular, oneLine)))))
 	return filling(16, title("Rules"), modes,
-		col(6, adder, caption("A site includes its subdomains. \"example.com @firefox\" is a site in one app. \"!\" in front makes an exception.")),
-		p.tools, card(6, 6, onTop(p.empty, center(p.none), p.list)))
+		col(6, adder, caption("A site includes its subdomains. \"example.com @firefox\" is a site in one app, \"!\" in front makes an exception.")),
+		p.tools, card(6, 6, onTop(p.empty, center(p.none), plain(p.list))))
 }
 
-func (p *rulesPage) modeCard(m rules.Mode, name, detail string) *option {
-	c := &modeCard{dot: newBox(colPrimary, colNone, 5), ring: newBox(colCard, colFaint, 9)}
+func (p *rulesPage) modeCard(m rules.Mode, name, detail string, t tone) *option {
+	c := &modeCard{dot: newBox(t.fg, colNone, 5), ring: newBox(colCard, colFaint, 9), tone: t, text: caption(detail)}
 	c.radio = onTop(c.ring, fixed(18, 18, center(fixed(10, 10, c.dot))))
-	l := row(12, c.radio, grow(col(2, newText(name, 14, colText, semibold, ellipsis), caption(detail))))
+	l := row(12, c.radio, grow(col(2, newText(name, 14, colText, semibold, ellipsis), c.text)))
 	l.Layout = rowLayout{gap: 12, top: true}
 	c.option = newOption("mode-"+string(m), name, 11, inset(15, 13, l), func() { p.choose(m) })
 	c.style = func(o *option) (fyne.ThemeColorName, fyne.ThemeColorName) {
 		switch {
 		case o.selected:
-			return colAroundBg, colPrimary
+			return t.bg, t.fg
 		case o.hovered:
 			return colCard, colFaint
 		}
@@ -126,11 +125,12 @@ func (p *rulesPage) render() {
 		c.choose(on)
 		c.dot.Hidden = !on
 		if on {
-			c.ring.paint(colCard, colPrimary, 2)
+			c.ring.paint(colCard, c.tone.fg, 2)
 		} else {
 			c.ring.paint(colCard, colFaint, 1.5)
 		}
 	}
+	p.modes[rules.Include].text.set(includes(&p.s))
 	p.buttons()
 	p.fill()
 }
@@ -150,7 +150,7 @@ func (p *rulesPage) choose(m rules.Mode) {
 	if m == rules.Include && !slices.ContainsFunc(p.s.Include, func(r rules.Rule) bool { return !r.Off }) {
 		p.confirm("Switch to Include mode?",
 			"Its list is empty. Until you add something, nothing that follows the system proxy settings uses the exit node.",
-			"Switch", primary, func() { p.switchMode(m) })
+			"Switch", primary, func() { p.switchMode(m) }).list = true
 		return
 	}
 	p.switchMode(m)
@@ -169,15 +169,6 @@ func (p *rulesPage) switchMode(m rules.Mode) {
 	})
 }
 
-// listChanged closes the editor when another list is about to be shown, because
-// its rule belongs to the previous one.
-func (p *rulesPage) listChanged() {
-	if p.editing != nil {
-		p.editing.close()
-		p.editing = nil
-	}
-}
-
 // addRules submits rules. done gets the error text, or "".
 func (v *view) addRules(list rules.List, done func(string)) {
 	v.do(ipc.Command{Op: ipc.OpAdd, Mode: v.s.Mode, Rules: list}, done)
@@ -187,19 +178,14 @@ func (p *rulesPage) submit() {
 	if p.switching || p.entry.value() == "" {
 		return
 	}
-	r, err := rules.ParseRule(p.entry.in.Text)
+	sent := p.entry.in.Text
+	r, err := rules.ParseRule(sent)
 	if err != nil {
 		p.entry.fail(err.Error())
 		p.view.render()
 		return
 	}
-	p.addRules(rules.List{r}, func(err string) {
-		if err == "" {
-			p.entry.in.SetText("")
-		}
-		p.entry.fail(err)
-		p.view.render()
-	})
+	p.addRules(rules.List{r}, func(err string) { p.answered(p.entry, sent, "", err) })
 }
 
 func (p *rulesPage) addApp() {
@@ -208,7 +194,7 @@ func (p *rulesPage) addApp() {
 		if !p.switching {
 			p.addRules(rules.List{{App: rule}}, p.setErr)
 		}
-	})
+	}).list = true
 }
 
 func (p *rulesPage) addPreset() {
@@ -224,11 +210,11 @@ func (p *rulesPage) addPreset() {
 		}
 		list = append(list, c)
 	}
-	p.pick("Add a service", "Search services", list, func(name string) {
+	p.pick("Add a service", "Search services", func() []choice { return list }, func() string { return "" }, func(name string) {
 		if !p.switching {
 			p.run(ipc.Command{Op: ipc.OpPreset, Mode: p.s.Mode, Name: name})
 		}
-	})
+	}).list = true
 }
 
 func (p *rulesPage) moreMenu() {
@@ -272,8 +258,8 @@ func (p *rulesPage) paste() {
 		d.Refresh()
 	}
 	d = p.openDialog("Paste or import", 520, false, col(12,
-		caption("Sites separated by spaces, commas or lines, or a backup of your rules."), in, fail,
-		buttons(newButton("paste-add", "", "Add", primary, func() {
+		caption("Sites separated by spaces, commas or lines, or a backup of your rules."), in),
+		col(12, fail, buttons(newButton("paste-add", "", "Add", primary, func() {
 			profiles, list, err := config.ParseImport(in.Text)
 			switch {
 			case err != nil:
@@ -284,7 +270,7 @@ func (p *rulesPage) paste() {
 				p.addRules(list, done)
 			}
 		}), newButton("paste-cancel", "", "Cancel", secondary, func() { d.close() }))))
-	in.esc = d.close
+	d.list = true
 	p.win.Canvas().Focus(in)
 }
 
@@ -335,10 +321,7 @@ func (p *rulesPage) fill() {
 			p.items = append(append(p.items, ruleItem{rule: rules.Rule{Group: g}, group: all}), members...)
 		}
 	}
-	count := fmt.Sprintf("%d rules", len(list))
-	if len(list) == 1 {
-		count = "1 rule"
-	}
+	count := ruleCount(len(list))
 	if off > 0 {
 		count += fmt.Sprintf(", %d off", off)
 	}
@@ -350,6 +333,13 @@ func (p *rulesPage) fill() {
 		p.list.SetItemHeight(i, p.height(it))
 	}
 	p.list.Refresh()
+}
+
+func ruleCount(n int) string {
+	if n == 1 {
+		return "1 rule"
+	}
+	return fmt.Sprintf("%d rules", n)
 }
 
 func (p *rulesPage) height(it ruleItem) float32 {
@@ -393,7 +383,7 @@ type ruleRow struct {
 
 	head      *fyne.Container
 	name      *text
-	size      *pill
+	size      *text
 	removeAll *button
 	allOn     *toggle
 }
@@ -418,8 +408,8 @@ func newRuleRow(p *rulesPage) *ruleRow {
 	r.rule = inset(14, 0, row(12, r.tile.Container, grow(col(0, r.title, r.sub, r.hint)), r.except.Container,
 		row(2, r.edit, r.remove), r.on))
 
-	r.name = newText("", 13, colText, semibold, oneLine)
-	r.size = newPill("", neutral)
+	r.name = newText("", 13, colText, semibold, ellipsis)
+	r.size = newText("", 12, colMuted, regular, oneLine)
 	r.removeAll = iconButton("", "trash-2", "", ghostDanger, func() {
 		p.remove(r.it.group, ipc.Command{Op: ipc.OpRemoveGroup, Mode: p.s.Mode, Name: r.it.rule.Group})
 	})
@@ -427,7 +417,7 @@ func newRuleRow(p *rulesPage) *ruleRow {
 		p.run(ipc.Command{Op: ipc.OpGroup, Mode: p.s.Mode, Name: r.it.rule.Group, Enabled: on})
 	})
 	r.allOn.scale = .85
-	r.head = onTop(newBox(colNeutral, colNone, 8), inset(14, 0, row(12, row(8, r.name, r.size.Container), grow(caption("")), r.removeAll, r.allOn)))
+	r.head = onTop(newBox(colNeutral, colNone, 8), inset(14, 0, row(12, grow(r.name), r.size, r.removeAll, r.allOn)))
 	r.ExtendBaseWidget(r)
 	return r
 }
@@ -454,7 +444,7 @@ func (r *ruleRow) set(it ruleItem) {
 	if it.group != nil {
 		id := strings.ToLower(x.Group)
 		r.name.set(x.Group)
-		r.size.set(fmt.Sprint(len(it.group)), neutral)
+		r.size.set(ruleCount(len(it.group)))
 		r.removeAll.name, r.removeAll.label = "remove-group-"+id, "Remove the group "+x.Group
 		r.allOn.name, r.allOn.label = "group-"+id, "Use the group "+x.Group
 		sync(r.allOn, slices.ContainsFunc(it.group, func(r rules.Rule) bool { return !r.Off }))
@@ -569,12 +559,13 @@ func (p *rulesPage) edit(old rules.Rule) {
 		line("Note", note.Container),
 		line("Group", group.Container),
 		row(12, grow(col(1, body("Exception"), caption("Treat this as not listed, although another rule matches."))), except),
-		fail,
+	), col(12, fail,
 		buttons(newButton("edit-save", "", "Save", primary, save), newButton("edit-cancel", "", "Cancel", secondary, func() { d.close() })),
 	))
 	for _, f := range []*field{site, app, note, group} {
-		f.in.esc = d.close
 		f.in.OnSubmitted = func(string) { save() }
 	}
-	p.editing = d
+	d.list = true
+	site.in.CursorColumn = len([]rune(old.Site))
+	p.win.Canvas().Focus(site.in)
 }

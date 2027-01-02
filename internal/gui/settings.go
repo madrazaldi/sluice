@@ -25,6 +25,8 @@ type settingsPage struct {
 	startPort   int // the port in use
 	checks      []ipc.Check
 	checking    bool
+
+	kept map[string]fyne.CanvasObject // the controls by name
 }
 
 func (p *settingsPage) build() fyne.CanvasObject {
@@ -53,7 +55,8 @@ func (p *settingsPage) pick(tab string) {
 	p.view.render()
 }
 
-// render builds the tab anew. Only the text fields stay, with what is typed.
+// render builds the tab anew around the controls, which stay, so that they keep
+// the focus and what is typed.
 func (p *settingsPage) render() {
 	var parts []fyne.CanvasObject
 	switch p.tab {
@@ -74,9 +77,40 @@ func (p *settingsPage) render() {
 // toggle is a setting with a switch. Until the main process has confirmed a
 // change, the state that render shows is the old one.
 func (p *settingsPage) toggle(name, head, hint string, on bool, change func(bool)) fyne.CanvasObject {
-	t := newToggle(name, head, change)
-	t.jump(on)
-	return setting(head, hint, t)
+	return setting(head, hint, p.keptToggle(name, head, on, change))
+}
+
+func (p *settingsPage) keptToggle(name, label string, on bool, change func(bool)) *toggle {
+	t := keep(p, name, func() *toggle { return newToggle(name, label, nil) })
+	t.change = change
+	t.set(on)
+	return t
+}
+
+// keptButton returns the button of an earlier render, or a new one.
+func (p *settingsPage) keptButton(name, icon, label string, k kind, tap func()) *button {
+	b := keep(p, name, func() *button { return newButton(name, icon, label, k, nil) })
+	b.tap = tap
+	b.set(icon, label)
+	return b
+}
+
+func (p *settingsPage) forgetButton(name, label string, tap func()) *button {
+	b := keep(p, name, func() *button { return iconButton(name, "trash-2", label, ghostDanger, nil) })
+	b.tap = tap
+	return b
+}
+
+func keep[T fyne.CanvasObject](p *settingsPage, name string, create func() T) T {
+	if o, ok := p.kept[name].(T); ok {
+		return o
+	}
+	if p.kept == nil {
+		p.kept = map[string]fyne.CanvasObject{}
+	}
+	o := create()
+	p.kept[name] = o
+	return o
 }
 
 // option is a toggle for a part of the settings.
@@ -145,7 +179,9 @@ func (p *settingsPage) networkRow(n config.Network, current bool) fyne.CanvasObj
 	}
 	controls := []fyne.CanvasObject{}
 	if names := p.s.ProfileNames(); len(names) > 1 {
-		b := small(selectButton("profile-"+n.ID, "", cmp.Or(n.Profile, "Keep the profile"), nil))
+		name := "profile-" + n.ID
+		b := keep(p, name, func() *button { return small(selectButton(name, "", "", nil)) })
+		b.set("", cmp.Or(n.Profile, "Keep the profile"))
 		b.tap = func() {
 			items := []*fyne.MenuItem{}
 			for _, name := range append([]string{""}, names...) {
@@ -163,13 +199,12 @@ func (p *settingsPage) networkRow(n config.Network, current bool) fyne.CanvasObj
 		}
 		controls = append(controls, fixed(150, 0, b))
 	}
-	trusted := newToggle("trusted-"+n.ID, "Trust "+n.Name, func(on bool) {
+	trusted := p.keptToggle("trusted-"+n.ID, "Trust "+n.Name, n.Trusted, func(on bool) {
 		p.configure(func(c *config.Settings) { network(c, n).Trusted = on })
 	})
-	trusted.jump(n.Trusted)
 	controls = append(controls, row(8, newText("Trusted", 13, colMuted, regular, oneLine), trusted))
 	if p.s.Settings.Network(n.ID) != nil {
-		controls = append(controls, iconButton("forget-"+n.ID, "trash-2", "Forget "+n.Name, ghostDanger, func() {
+		controls = append(controls, p.forgetButton("forget-"+n.ID, "Forget "+n.Name, func() {
 			p.configure(func(c *config.Settings) {
 				c.Networks = slices.DeleteFunc(c.Networks, func(x config.Network) bool { return x.ID == n.ID })
 			})
@@ -184,35 +219,29 @@ func (p *settingsPage) profiles() []fyne.CanvasObject {
 	rows := []fyne.CanvasObject{}
 	for _, n := range p.s.ProfileNames() {
 		if n == p.s.Title() {
-			rows = append(rows, setting(n, "", newPill("In use", around).Container))
+			rows = append(rows, setting(n, "", fixed(0, smallButton, center(newPill("In use", around).Container))))
 			continue
 		}
 		rows = append(rows, setting(n, "",
-			small(newButton("use-"+n, "", "Use", secondary, func() { p.run(ipc.Command{Op: ipc.OpProfile, Name: n}) })),
-			iconButton("remove-"+n, "trash-2", "Remove "+n, ghostDanger, func() {
+			small(p.keptButton("use-"+n, "", "Use", secondary, func() { p.run(ipc.Command{Op: ipc.OpProfile, Name: n}) })),
+			p.forgetButton("remove-"+n, "Remove "+n, func() {
 				p.confirm("Remove the profile "+n+"?", "Its rules are deleted.", "Remove", solidDanger,
 					func() { p.run(ipc.Command{Op: ipc.OpRemoveProfile, Name: n}) })
 			})))
 	}
 	submit := func(op string) func() {
 		return func() {
-			p.do(ipc.Command{Op: op, Name: p.profileName.value()}, func(err string) {
-				if err == "" {
-					p.profileName.in.SetText("")
-				}
-				p.profileName.fail(err)
-				p.view.render()
-			})
+			sent := p.profileName.in.Text
+			p.do(ipc.Command{Op: op, Name: p.profileName.value()}, func(err string) { p.answered(p.profileName, sent, "", err) })
 		}
 	}
-	add := newButton("profile-add", "copy", "Copy to a new one", primary, submit(ipc.OpAddProfile))
-	rename := newButton("profile-rename", "pencil", "Rename", secondary, submit(ipc.OpRenameProfile))
-	check := func(string) {
+	add := p.keptButton("profile-add", "copy", "Copy to a new one", primary, submit(ipc.OpAddProfile))
+	rename := p.keptButton("profile-rename", "pencil", "Rename", secondary, submit(ipc.OpRenameProfile))
+	p.profileName.changed = func() {
 		add.setOff(p.profileName.value() == "")
 		rename.setOff(add.off)
 	}
-	check("")
-	p.profileName.in.OnChanged = check
+	p.profileName.changed()
 	line := row(8, grow(p.profileName.Container), add, rename)
 	line.Layout = rowLayout{gap: 8, top: true}
 	return []fyne.CanvasObject{
@@ -225,7 +254,7 @@ func (p *settingsPage) connection() []fyne.CanvasObject {
 	s := &p.s
 	parts := []fyne.CanvasObject{}
 
-	choose := newButton("dns-preset", "", "Choose", secondary, nil)
+	choose := p.keptButton("dns-preset", "", "Choose", secondary, nil)
 	choose.tap = func() {
 		items := []*fyne.MenuItem{}
 		for _, o := range []struct{ label, servers string }{
@@ -238,9 +267,9 @@ func (p *settingsPage) connection() []fyne.CanvasObject {
 		}
 		p.menu(choose, items...)
 	}
-	saveDNS := newButton("dns-save", "", "Save", primary, p.saveDNS)
-	p.dns.in.OnChanged = func(v string) { saveDNS.setOff(v == strings.Join(p.s.DNSServers, ", ")) }
-	p.dns.in.OnChanged(p.dns.in.Text)
+	saveDNS := p.keptButton("dns-save", "", "Save", primary, p.saveDNS)
+	p.dns.changed = func() { saveDNS.setOff(p.dns.in.Text == strings.Join(p.s.DNSServers, ", ")) }
+	p.dns.changed()
 	line := row(8, grow(p.dns.Container), choose, saveDNS)
 	line.Layout = rowLayout{gap: 8, top: true}
 	parts = append(parts, section("DNS for the normal connection",
@@ -260,14 +289,15 @@ func (p *settingsPage) connection() []fyne.CanvasObject {
 			rows = append(rows, setting(t.Name, "", newPill("Set", around).Container))
 		}
 	}
-	savePort := newButton("port-save", "", "Save", primary, p.savePort)
-	p.port.in.OnChanged = func(v string) { savePort.setOff(v == strconv.Itoa(p.s.ProxyPort)) }
-	p.port.in.OnChanged(p.port.in.Text)
+	savePort := p.keptButton("port-save", "", "Save", primary, p.savePort)
+	p.port.changed = func() { savePort.setOff(p.port.in.Text == strconv.Itoa(p.s.ProxyPort)) }
+	p.port.changed()
 	note := "Apps with a proxy setting of their own can use " + s.ProxyAddr + ", HTTP or SOCKS5."
 	if s.ProxyPort != p.startPort {
 		note = "Used from the next start of sluice."
 	}
-	rows = append(rows, setting("Port", note, fixed(110, 0, p.port.Container), savePort))
+	rows = append(rows, inset(16, 12, row(16, grow(col(2, body("Port"), caption(note), p.port.err)),
+		fixed(110, 0, p.port.frame), savePort)))
 	parts = append(parts, section("Proxy", "", rowsCard(rows...)))
 	if s.Helper.Supported {
 		parts = append(parts, p.helper())
@@ -277,12 +307,9 @@ func (p *settingsPage) connection() []fyne.CanvasObject {
 
 func (p *settingsPage) saveDNS() {
 	servers := strings.FieldsFunc(p.dns.in.Text, func(r rune) bool { return r == ',' || r == ' ' || r == ';' })
+	sent := p.dns.in.Text
 	p.configureThen(func(c *config.Settings) { c.DNSServers = servers }, func(err string) {
-		if err == "" {
-			p.dns.in.SetText(strings.Join(p.s.DNSServers, ", "))
-		}
-		p.dns.fail(err)
-		p.view.render()
+		p.answered(p.dns, sent, strings.Join(p.s.DNSServers, ", "), err)
 	})
 }
 
@@ -293,9 +320,9 @@ func (p *settingsPage) savePort() {
 		p.view.render()
 		return
 	}
+	sent := p.port.in.Text
 	p.configureThen(func(c *config.Settings) { c.ProxyPort = n }, func(err string) {
-		p.port.fail(err)
-		p.view.render()
+		p.answered(p.port, sent, strconv.Itoa(p.s.ProxyPort), err)
 	})
 }
 
@@ -306,7 +333,7 @@ func (p *settingsPage) helper() fyne.CanvasObject {
 	if !h.Running {
 		const command = "sudo sluice helper install"
 		return section("Helper", hint, rowsCard(setting("Not installed", command,
-			small(newButton("copy-helper", "copy", "Copy command", secondary, func() {
+			small(p.keptButton("copy-helper", "copy", "Copy command", secondary, func() {
 				fyne.CurrentApp().Clipboard().SetContent(command)
 				p.toast("Copied the command", nil)
 			})))))
@@ -322,11 +349,12 @@ func (p *settingsPage) helper() fyne.CanvasObject {
 }
 
 func (p *settingsPage) diagnosis() []fyne.CanvasObject {
-	start := small(newButton("doctor", "", "Start", primary, p.diagnose))
+	label := "Start"
 	if p.checking {
-		start.set("", "Checking…")
-		start.setOff(true)
+		label = "Checking…"
 	}
+	start := small(p.keptButton("doctor", "", label, primary, p.diagnose))
+	start.setOff(p.checking)
 	rows := []fyne.CanvasObject{}
 	for _, c := range p.checks {
 		pic, color := "info", colMuted

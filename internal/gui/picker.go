@@ -13,13 +13,14 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
 // programs knows the programs on this computer.
 type programs struct {
 	apps  ipc.Apps
+	asked bool                     // whether there was an answer yet
 	known map[string]apps.App      // installed programs by rule
 	icons map[string]*canvas.Image // by file; nil while loading, or without one
 }
@@ -29,19 +30,31 @@ func (v *view) refreshApps() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if a, err := v.be.Apps(ctx); err == nil {
-			v.post(func() { v.setApps(a) })
-		}
+		a, err := v.be.Apps(ctx)
+		v.post(func() {
+			if err != nil {
+				a = v.apps
+			}
+			v.setApps(a)
+		})
 	}()
 }
 
 func (v *view) setApps(a ipc.Apps) {
 	same := slices.Equal(a.Running, v.apps.Running) && slices.EqualFunc(a.Installed, v.apps.Installed,
 		func(a, b apps.App) bool { return a.Rule == b.Rule && a.Name == b.Name && a.Icon == b.Icon })
-	v.apps = a
+	first := !v.asked
+	v.apps, v.asked = a, true
 	if !same {
 		clear(v.known)
 		v.render()
+	}
+	if !same || first {
+		for _, d := range v.dialogs {
+			if d.fill != nil {
+				d.fill()
+			}
+		}
 	}
 }
 
@@ -118,44 +131,66 @@ type choice struct {
 	badge      string
 }
 
-// pick lets the user choose from a list that can be searched.
-func (v *view) pick(name, placeholder string, list []choice, chosen func(string)) {
+// pick lets the user choose from a list that can be searched. While there is
+// nothing to choose, it shows none.
+func (v *view) pick(name, placeholder string, all func() []choice, none func() string, chosen func(string)) *dialog {
+	list := all()
 	shown := list
 	var d *dialog
 	done := func(c choice) {
 		d.close()
 		chosen(c.value)
 	}
-	var items *widget.List
-	items = widget.NewList(
+	var items *keyList
+	items = newList(
 		func() int { return len(shown) },
 		func() fyne.CanvasObject { return newChoiceRow() },
 		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*choiceRow).set(v, shown[i], items.Refresh) },
 	)
 	items.HideSeparators = true
 	items.OnSelected = func(i widget.ListItemID) { done(shown[i]) }
-	none := caption("Nothing matches.")
-	none.Hide()
-	search := newEntry("pick-search", placeholder)
-	search.OnChanged = func(q string) {
+	empty := newText("", 13, colMuted, regular, oneLine)
+	filter := func(q string) {
 		q = strings.ToLower(strings.TrimSpace(q))
 		shown = slices.DeleteFunc(slices.Clone(list), func(c choice) bool {
 			return !strings.Contains(strings.ToLower(c.title+"\n"+c.sub), q)
 		})
-		none.Hidden = len(shown) > 0
+		switch {
+		case len(list) == 0:
+			empty.set(none())
+		case len(shown) == 0:
+			empty.set("Nothing matches.")
+		default:
+			empty.set("")
+		}
 		items.ScrollToTop()
 		items.Refresh()
-		none.Refresh()
 	}
+	search := newSearch("pick-search", placeholder, filter)
 	search.OnSubmitted = func(string) {
 		if len(shown) > 0 {
 			done(shown[0])
 		}
 	}
-	d = v.openDialog(name, 460, true, col(12, search, container.New(onLayout{}, center(none), fixed(0, 360, items))))
-	search.esc = d.close
+	const rows = 7
+	content := col(12, search, onTop(center(empty), fixed(0, rows*(choiceHeight+theme.Padding())-theme.Padding(), plain(items))))
+	content.Layout = colLayout{gap: 12, fill: true}
+	d = v.openDialog(name, 460, true, content, nil)
+	d.fill = func() {
+		if len(list) > 0 {
+			return // it must not move below the pointer
+		}
+		list = all()
+		filter(search.Text)
+		d.Refresh()
+	}
+	filter("")
+	d.Refresh()
 	v.win.Canvas().Focus(search)
+	return d
 }
+
+const choiceHeight = 50
 
 type choiceRow struct {
 	widget.BaseWidget
@@ -186,12 +221,21 @@ func (r *choiceRow) set(v *view, c choice, reload func()) {
 	r.content.Refresh()
 }
 
-func (r *choiceRow) MinSize() fyne.Size { return fyne.NewSize(80, 50) }
+func (r *choiceRow) MinSize() fyne.Size { return fyne.NewSize(80, choiceHeight) }
 
 func (r *choiceRow) CreateRenderer() fyne.WidgetRenderer { return widget.NewSimpleRenderer(r.content) }
 
 // pickApp lets the user choose a program. skip leaves some out.
-func (v *view) pickApp(name string, running bool, skip func(rule string) bool, chosen func(rule string)) {
+func (v *view) pickApp(name string, running bool, skip func(rule string) bool, chosen func(rule string)) *dialog {
+	return v.pick(name, "Search apps", func() []choice { return v.appChoices(running, skip) }, func() string {
+		if !v.asked {
+			return "Looking for apps…"
+		}
+		return "There are no apps to choose."
+	}, chosen)
+}
+
+func (v *view) appChoices(running bool, skip func(rule string) bool) []choice {
 	list, seen := []choice{}, map[string]bool{}
 	add := func(c choice) {
 		if c.value != "" && !seen[c.value] && (skip == nil || !skip(c.value)) {
@@ -211,5 +255,5 @@ func (v *view) pickApp(name string, running bool, skip func(rule string) bool, c
 		_, sub := v.appTitle(a.Rule)
 		add(choice{value: a.Rule, title: a.Name, sub: sub})
 	}
-	v.pick(name, "Search apps", list, chosen)
+	return list
 }

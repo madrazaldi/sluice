@@ -158,9 +158,12 @@ func (v *view) set(s ipc.State) {
 	v.loaded = true
 	if s.Rev >= v.s.Rev { // otherwise a late reply
 		if s.Mode != v.s.Mode || s.Config.Profile.Name != v.s.Config.Profile.Name {
-			v.rules.listChanged()
+			v.listChanged()
 		}
 		v.s = s
+		if !s.History {
+			v.activity.forget()
+		}
 	}
 	if first {
 		v.settings.load()

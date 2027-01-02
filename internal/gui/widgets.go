@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"image/color"
 	"slices"
 	"strings"
 	"time"
@@ -128,7 +129,7 @@ func (t *text) layoutLines(w float32) []string {
 	t.linesFor = w
 	t.lines = []string{t.s}
 	switch {
-	case t.flow == ellipsis && w < t.size:
+	case t.flow != oneLine && w < t.size: // no room for any text
 		t.lines[0] = ""
 	case t.flow == ellipsis && t.measure(t.s) > w+.5:
 		r := []rune(t.s)
@@ -353,6 +354,16 @@ func (p *pill) set(s string, t tone) {
 
 // Controls. The name is for tests.
 
+// unhandled passes a key on to the window, which only gets those that are typed
+// while nothing has the focus.
+func unhandled(k *fyne.KeyEvent) {
+	for _, w := range fyne.CurrentApp().Driver().AllWindows() {
+		if fn := w.Canvas().OnTypedKey(); fn != nil {
+			fn(k)
+		}
+	}
+}
+
 // pressable has what all controls that can be clicked share.
 type pressable struct {
 	widget.BaseWidget
@@ -388,10 +399,14 @@ func (p *pressable) FocusGained()                     { p.focused = true; p.chan
 func (p *pressable) FocusLost()                       { p.focused = false; p.changed() }
 func (p *pressable) TypedRune(rune)                   {}
 func (p *pressable) Disabled() bool                   { return p.off }
+func (p *pressable) Enable()                          { p.setOff(false) }
+func (p *pressable) Disable()                         { p.setOff(true) }
 func (p *pressable) TypedKey(k *fyne.KeyEvent) {
 	if k.Name == fyne.KeySpace || k.Name == fyne.KeyReturn || k.Name == fyne.KeyEnter {
 		p.Tapped(nil)
+		return
 	}
+	unhandled(k)
 }
 func (p *pressable) Cursor() desktop.Cursor {
 	if p.off {
@@ -478,8 +493,14 @@ func (b *button) restyle() {
 	switch b.kind {
 	case primary:
 		fg, fill, border = theme.ColorNameForegroundOnPrimary, colPrimary, colNone
+		if lit {
+			fill = colPrimaryLit
+		}
 	case solidDanger:
 		fg, fill, border = colDanger, colDangerBg, colDanger
+		if lit {
+			fg, fill = colCard, colDanger
+		}
 	case ghost, ghostDanger:
 		fg, fill, border = colMuted, colNone, colNone
 		if lit && b.kind == ghostDanger {
@@ -593,7 +614,7 @@ type toggle struct {
 }
 
 func newToggle(name, label string, change func(bool)) *toggle {
-	t := &toggle{change: change, scale: 1, track: newBox(colFaint, colNone, 11), knob: newBox(colCard, colNone, 8)}
+	t := &toggle{change: change, scale: 1, track: newBox(colFaint, colNone, 11), knob: newBox(colKnob, colNone, 8)}
 	t.name, t.label, t.update = name, label, t.restyle
 	t.tap = func() {
 		t.slide(!t.on)
@@ -607,17 +628,18 @@ func newToggle(name, label string, change func(bool)) *toggle {
 }
 
 func (t *toggle) restyle() {
-	fill, border := colFaint, colNone
+	fill, border, knob := colFaint, colNone, colKnob
 	if t.on {
-		fill = colPrimary
+		fill, knob = colPrimary, theme.ColorNameForegroundOnPrimary
 	}
 	if t.off {
-		fill = colNeutral
+		fill, knob = colNeutral, colFaint
 	}
 	if t.focused {
 		border = colText
 	}
 	t.track.paint(fill, border, 2)
+	t.knob.paint(knob, colNone, 1)
 }
 
 func (t *toggle) knobAt(on bool) fyne.Position {
@@ -635,7 +657,7 @@ func (t *toggle) set(on bool) {
 	}
 }
 
-// jump is set without the movement, for rows that are reused.
+// jump is set without the movement, for what was not visible before.
 func (t *toggle) jump(on bool) {
 	if t.anim != nil {
 		t.anim.Stop()
@@ -647,6 +669,10 @@ func (t *toggle) jump(on bool) {
 }
 
 func (t *toggle) slide(on bool) {
+	if t.Size().IsZero() {
+		t.jump(on)
+		return
+	}
 	if t.anim != nil {
 		t.anim.Stop()
 	}
@@ -770,7 +796,6 @@ func (s *segments) set(value string) {
 type entry struct {
 	widget.Entry
 	name string
-	esc  func()
 }
 
 func newEntry(name, placeholder string) *entry {
@@ -788,28 +813,117 @@ func (e *entry) MinSize() fyne.Size {
 }
 
 func (e *entry) TypedKey(k *fyne.KeyEvent) {
-	if k.Name == fyne.KeyEscape && e.esc != nil {
-		e.esc()
+	if k.Name == fyne.KeyEscape {
+		unhandled(k)
 		return
 	}
 	e.Entry.TypedKey(k)
 }
 
+// newSearch is a field that filters a list while typing.
+func newSearch(name, placeholder string, changed func(string)) *entry {
+	e := newEntry(name, placeholder)
+	e.Icon = glyph{"search", colMuted}
+	empty := iconButton(name+"-clear", "x", "Clear the search", ghost, func() { e.SetText("") })
+	empty.Hide()
+	e.ActionItem = empty
+	e.OnChanged = func(s string) {
+		if s == "" {
+			empty.Hide()
+		} else {
+			empty.Show()
+		}
+		changed(s)
+	}
+	return e
+}
+
+// keyList is a list that can be used with the keyboard.
+type keyList struct{ widget.List }
+
+func newList(length func() int, create func() fyne.CanvasObject, update func(widget.ListItemID, fyne.CanvasObject)) *keyList {
+	l := &keyList{}
+	l.Length, l.CreateItem, l.UpdateItem = length, create, update
+	l.ExtendBaseWidget(l)
+	return l
+}
+
+func (l *keyList) TypedKey(k *fyne.KeyEvent) {
+	switch k.Name {
+	case fyne.KeyEscape:
+		unhandled(k)
+	case fyne.KeyReturn, fyne.KeyEnter:
+		l.List.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
+	default:
+		l.List.TypedKey(k)
+	}
+}
+
+// noShadow is a theme without Fyne's shadows at the edges of what scrolls, which
+// look like stray lines inside of a card.
+type noShadow struct{ fyne.Theme }
+
+func (t noShadow) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
+	if n == theme.ColorNameShadow {
+		return color.Transparent
+	}
+	return t.Theme.Color(n, v)
+}
+
+func plain(o fyne.CanvasObject) fyne.CanvasObject {
+	return container.NewThemeOverride(o, noShadow{fyne.CurrentApp().Settings().Theme()})
+}
+
 // field is a text field with an error message.
 type field struct {
 	*fyne.Container
-	in  *entry
-	err *text
+	in      *entry
+	err     *text
+	frame   *fyne.Container // the field without the message
+	ring    *box            // marks the field as wrong
+	changed func()
 }
 
 func newField(name, placeholder string) *field {
 	f := &field{in: newEntry(name, placeholder), err: newText("", 12, colDanger, regular, wrapped)}
 	f.err.Hide()
-	f.Container = col(4, f.in, f.err)
+	f.ring = newBox(colNone, colDanger, 8)
+	f.ring.line = 2
+	f.ring.Hide()
+	f.frame = container.New(belowLayout{}, f.in, f.ring)
+	f.Container = col(4, f.frame, f.err)
+	f.in.OnChanged = func(string) {
+		f.fail("")
+		if f.changed != nil {
+			f.changed()
+		}
+	}
 	return f
 }
 
-func (f *field) fail(s string) { f.err.set(s) }
+func (f *field) fail(s string) {
+	f.err.set(s)
+	if s == "" {
+		f.ring.Hide()
+	} else {
+		f.ring.Show()
+	}
+}
+
+// answered handles the reply to a command with the text sent, which next
+// replaces. What was typed meanwhile stays.
+func (v *view) answered(f *field, sent, next, err string) {
+	switch {
+	case err == "" && f.in.Text == sent:
+		f.fail("")
+		f.in.SetText(next)
+	case err != "" && f.in.Text == sent:
+		f.fail(err)
+	case err != "":
+		v.setErr(err)
+	}
+	v.render()
+}
 
 func (f *field) value() string { return strings.TrimSpace(f.in.Text) }
 

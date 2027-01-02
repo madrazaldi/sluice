@@ -50,6 +50,9 @@ const (
 	colWarnBg   fyne.ThemeColorName = "warn-soft"
 	colDanger   fyne.ThemeColorName = "danger"
 	colDangerBg fyne.ThemeColorName = "danger-soft"
+
+	colPrimaryLit fyne.ThemeColorName = "primary-lit" // below the pointer
+	colKnob       fyne.ThemeColorName = "knob"
 )
 
 // tone is a pair of colors: for text and icons, and for the surface below.
@@ -108,6 +111,9 @@ var palette = map[fyne.ThemeColorName][2]color.NRGBA{
 	colWarnBg:   {rgb(0xfdf0d9), rgb(0x33270f)},
 	colDanger:   {rgb(0xb3261e), rgb(0xff8a80)},
 	colDangerBg: {rgb(0xfce8e6), rgb(0x3a1a19)},
+
+	colPrimaryLit: {rgb(0x0a6359), rgb(0x6ce6d6)},
+	colKnob:       {rgb(0xffffff), rgb(0xe8eef1)},
 }
 
 // look is sluice's theme. It follows the system's choice of light or dark.

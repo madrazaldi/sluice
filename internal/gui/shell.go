@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"slices"
 	"time"
 
 	"github.com/madrazaldi/sluice/internal/ipc"
@@ -25,12 +26,14 @@ type shell struct {
 	alerts  *fyne.Container // above the page
 	content *fyne.Container
 	pages   map[page]fyne.CanvasObject
+	waiting *waiting // instead of a page, without a connection
 
 	toastBox  *fyne.Container
 	toastUndo func()
 	toastID   int
 
 	dialogs []*dialog
+	popup   *widget.PopUpMenu // the latest menu
 }
 
 type navItem struct {
@@ -66,11 +69,13 @@ func newShell(v *view) *shell {
 		sh.pages[n.page] = n.page.build()
 	}
 	sh.profile = selectButton("profile", "users", "", sh.profileMenu)
+	sh.profile.Hide()
 	sh.status = newStatusLine()
 	side := container.New(onLayout{}, newBox(colSidebar, colNone, 0),
 		container.New(sideLayout{}, brand, items, sh.profile, sh.status.Container))
 	sh.alerts = col(8)
-	sh.content = container.New(onLayout{}, newText("Connecting to sluice…", 14, colMuted, regular, oneLine))
+	sh.waiting = newWaiting()
+	sh.content = container.New(onLayout{}, sh.waiting.page)
 	sh.toastBox = container.New(toastLayout{})
 	sh.toastBox.Hide()
 	main := container.New(mainLayout{}, sh.alerts, sh.content)
@@ -113,22 +118,24 @@ func (sh *shell) show(p page) {
 		n.text.paint(c)
 	}
 	sh.render()
+	if p == page(sh.v.activity) {
+		sh.v.activity.refresh()
+	}
 }
 
 // render makes everything on screen show the current state.
 func (sh *shell) render() {
 	v := sh.v
 	sh.alerts.Objects = nil
-	if v.lost != "" {
-		sh.alerts.Add(banner(danger, "circle-alert", "Cannot reach sluice", v.lost))
-	}
 	if v.err != "" {
 		sh.alerts.Add(banner(danger, "circle-alert", "That did not work", v.err, action{"dismiss", "Dismiss", func() { v.setErr("") }}))
 	}
-	if !v.loaded {
-		if v.lost != "" {
-			sh.content.Hide()
-		}
+	if !v.loaded || v.lost != "" {
+		// What the pages say may no longer be true, and their controls cannot work.
+		sh.waiting.set(v.lost)
+		sh.status.show(colWarn, "Not connected")
+		sh.profile.Hide()
+		sh.content.Objects = []fyne.CanvasObject{sh.waiting.page}
 		sh.root.Refresh()
 		return
 	}
@@ -138,8 +145,33 @@ func (sh *shell) render() {
 	sh.status.set(&v.s)
 	sh.open.render()
 	sh.content.Objects = []fyne.CanvasObject{sh.pages[sh.open]}
-	sh.content.Show()
 	sh.root.Refresh()
+}
+
+// waiting tells that there is no connection to the main process.
+type waiting struct {
+	page      fyne.CanvasObject
+	tile      *tile
+	head, sub *text
+}
+
+func newWaiting() *waiting {
+	w := &waiting{tile: newTile("refresh-cw", 44, neutral), head: newText("", 20, colText, semibold, wrapped),
+		sub: newText("", 13, colMuted, regular, wrapped)}
+	w.page = scrolling(col(0, card(20, 18, row(14, w.tile.Container, grow(col(3, w.head, w.sub))))))
+	w.set("")
+	return w
+}
+
+func (w *waiting) set(lost string) {
+	if lost == "" {
+		w.head.set("Connecting to sluice…")
+		w.sub.set("")
+		return
+	}
+	w.tile.set("circle-alert", warning)
+	w.head.set("Cannot reach sluice")
+	w.sub.set(lost + "\nThis window reconnects by itself as soon as sluice runs again.")
 }
 
 // profileMenu switches between profiles.
@@ -176,6 +208,7 @@ func (v *view) menu(at fyne.CanvasObject, items ...*fyne.MenuItem) {
 	if m.MinSize().Height+pos.Y > c.Size().Height-8 {
 		pos.Y = max(pos.Y-at.Size().Height-8-m.MinSize().Height, 8)
 	}
+	v.popup = m
 	m.ShowAtPosition(pos)
 }
 
@@ -187,7 +220,7 @@ type statusLine struct {
 }
 
 func newStatusLine() *statusLine {
-	l := &statusLine{dot: newBox(colFaint, colNone, 4), text: newText("", 12, colMuted, regular, ellipsis)}
+	l := &statusLine{dot: newBox(colFaint, colNone, 4), text: newText("", 12, colMuted, regular, wrapped)}
 	l.Container = row(9, fixed(8, 8, l.dot), grow(l.text))
 	return l
 }
@@ -201,6 +234,10 @@ func (l *statusLine) set(s *ipc.State) {
 	case s.Splitting():
 		c = colAround
 	}
+	l.show(c, text)
+}
+
+func (l *statusLine) show(c fyne.ThemeColorName, text string) {
 	l.dot.paint(c, colNone, 1)
 	l.text.set(text)
 }
@@ -253,10 +290,6 @@ func (mainLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
 		place(o[0], x, 20, w, h)
 		y = 20 + h - 8
 	}
-	if t, ok := o[1].(*fyne.Container).Objects[0].(*text); ok {
-		place(o[1], 28, 24, s.Width-56, t.lineHeight())
-		return
-	}
 	place(o[1], 0, y, s.Width, s.Height-y)
 }
 
@@ -272,10 +305,13 @@ func (toastLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
 }
 
 // toast shows a message for a while. With undo, it has a button for that.
-func (sh *shell) toast(message string, undo func()) {
+func (sh *shell) toast(message string, undo func()) { sh.toastWith("check", message, undo) }
+
+func (sh *shell) toastWith(pic, message string, undo func()) {
 	sh.toastID++
 	id := sh.toastID
-	parts := []fyne.CanvasObject{newIcon("check", 16, colAround), newText(message, 13, colText, medium, oneLine)}
+	words := newText(message, 13, colText, medium, ellipsis)
+	parts := []fyne.CanvasObject{newIcon(pic, 16, colAround), fixed(min(words.measure(message)+1, 380), 0, words)}
 	wait := 3 * time.Second
 	if undo != nil {
 		wait = 8 * time.Second
@@ -308,6 +344,8 @@ type dialog struct {
 	// light ones have nothing to lose and close on a click next to them.
 	light bool
 	close func()
+	list  bool   // it is about the list of rules in use
+	fill  func() // called when the programs are known
 }
 
 func (d *dialog) Tapped(e *fyne.PointEvent) {
@@ -336,25 +374,66 @@ func (d *dialog) CreateRenderer() fyne.WidgetRenderer {
 	}
 }
 
-// openDialog shows a titled dialog.
-func (v *view) openDialog(name string, width float32, light bool, content fyne.CanvasObject) *dialog {
+// dialogLayout has the title, the content, and maybe the buttons, which stay
+// visible if the window is too low for all of the content.
+type dialogLayout struct{}
+
+const dialogGap = 14
+
+func (dialogLayout) heightFor(o []fyne.CanvasObject, w float32) float32 {
+	return colLayout{gap: dialogGap}.heightFor(o, w)
+}
+func (dialogLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.Size{} }
+func (dialogLayout) Layout(o []fyne.CanvasObject, s fyne.Size) {
+	top := heightOf(o[0], s.Width)
+	place(o[0], 0, 0, s.Width, top)
+	end := s.Height
+	if len(o) > 2 {
+		h := heightOf(o[2], s.Width)
+		place(o[2], 0, end-h, s.Width, h)
+		end -= h + dialogGap
+	}
+	place(o[1], 0, top+dialogGap, s.Width, max(end-top-dialogGap, 0))
+}
+
+// openDialog shows a titled dialog. Without a foot, which has the buttons, the
+// content must cope with less height than it asks for.
+func (v *view) openDialog(name string, width float32, light bool, content, foot fyne.CanvasObject) *dialog {
 	back := newBox(theme.ColorNameOverlayBackground, colBorder, 14)
 	back.shadow = true
 	d := &dialog{width: width, light: light}
 	d.close = func() { v.dismiss(d) }
 	head := row(12, grow(newText(name, 17, colText, semibold, wrapped)), iconButton("close", "x", "Close", ghost, d.close))
-	d.panel = container.New(onLayout{}, back, inset(20, 18, col(14, head, content)))
+	parts := []fyne.CanvasObject{head, content}
+	if foot != nil {
+		parts = []fyne.CanvasObject{head, scrollBody(content), foot}
+	}
+	d.panel = container.New(onLayout{}, back, inset(20, 18, container.New(dialogLayout{}, parts...)))
 	d.ExtendBaseWidget(d)
 	v.dialogs = append(v.dialogs, d)
 	v.win.Canvas().Overlays().Add(d)
 	return d
 }
 
+// dismiss closes a dialog and those it opened.
 func (v *view) dismiss(d *dialog) {
-	for i, o := range v.dialogs {
-		if o == d {
-			v.dialogs = v.dialogs[:i]
-			v.win.Canvas().Overlays().Remove(d)
+	if i := slices.Index(v.dialogs, d); i >= 0 {
+		v.dialogs = v.dialogs[:i]
+		v.win.Canvas().Overlays().Remove(d) // with those above it
+	}
+}
+
+// listChanged closes what is about the list of rules in use, when that is about
+// to be another one. What is chosen there would end up in the wrong list.
+func (v *view) listChanged() {
+	if v.popup != nil {
+		v.popup.Hide()
+		v.popup = nil
+	}
+	for _, d := range v.dialogs {
+		if d.list {
+			v.dismiss(d)
+			v.toastWith("info", "Another list is in use now, so the dialog was closed", nil)
 			return
 		}
 	}
@@ -368,12 +447,16 @@ func (v *view) closeDialog() {
 }
 
 // confirm asks before something happens.
-func (v *view) confirm(name, question, yes string, k kind, do func()) {
+func (v *view) confirm(name, question, yes string, k kind, do func()) *dialog {
 	var d *dialog
-	d = v.openDialog(name, 420, false, col(18, body(question), buttons(
-		newButton("confirm", "", yes, k, func() { d.close(); do() }),
-		newButton("cancel", "", "Cancel", secondary, func() { d.close() }),
-	)))
+	ok := newButton("confirm", "", yes, k, func() { d.close(); do() })
+	cancel := newButton("cancel", "", "Cancel", secondary, func() { d.close() })
+	d = v.openDialog(name, 420, false, body(question), buttons(ok, cancel))
+	if k == solidDanger {
+		ok = cancel
+	}
+	v.win.Canvas().Focus(ok)
+	return d
 }
 
 // buttons are the buttons at the end of a dialog, the main one first.

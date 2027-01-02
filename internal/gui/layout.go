@@ -208,6 +208,14 @@ func (onLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 	}
 }
 
+// belowLayout is onLayout for which the first object decides the size.
+type belowLayout struct{ onLayout }
+
+func (belowLayout) heightFor(objs []fyne.CanvasObject, w float32) float32 {
+	return heightOf(objs[0], w)
+}
+func (belowLayout) MinSize(objs []fyne.CanvasObject) fyne.Size { return objs[0].MinSize() }
+
 // fixedLayout has a fixed size. Zero leaves a dimension to the object, which is
 // centered.
 type fixedLayout struct{ w, h float32 }
@@ -292,6 +300,44 @@ func (l scrollLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 func scrolling(content fyne.CanvasObject) fyne.CanvasObject {
 	l := &pageLayout{}
 	return container.New(scrollLayout{l}, container.NewVScroll(container.New(l, content)))
+}
+
+// bodyLayout is for a scroll container that is as high as its content if there
+// is room. It is a bit wider, for the scroll bar and so that no border is cut.
+type bodyLayout struct {
+	content fyne.CanvasObject
+	width   float32
+}
+
+// heightFor leaves a pixel, or rounding could make the scroll bar show up.
+func (l *bodyLayout) heightFor(_ []fyne.CanvasObject, w float32) float32 {
+	return heightOf(l.content, w) + 1
+}
+func (l *bodyLayout) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.Size{} }
+func (l *bodyLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	changed := l.width != size.Width
+	l.width = size.Width
+	place(objs[0], -bleed, 0, size.Width+2*bleed, size.Height)
+	if changed {
+		objs[0].Refresh()
+	}
+}
+
+const bleed = 10
+
+// widthLayout gives the content of the scroll container its height.
+type widthLayout struct{ *bodyLayout }
+
+func (l widthLayout) MinSize([]fyne.CanvasObject) fyne.Size {
+	return fyne.NewSize(0, heightOf(l.content, l.width))
+}
+func (l widthLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	place(objs[0], bleed, 0, size.Width-2*bleed, size.Height)
+}
+
+func scrollBody(content fyne.CanvasObject) *fyne.Container {
+	l := &bodyLayout{content: content}
+	return container.New(l, plain(container.NewVScroll(container.New(widthLayout{l}, content))))
 }
 
 // filling makes a page whose last part gets the remaining height.

@@ -1,10 +1,10 @@
 package gui
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +26,7 @@ type overviewPage struct {
 	headline  *text
 	sub       *text
 	hint      *button // what to do next, if anything
+	hintRow   *fyne.Container
 	pause     *button
 	enabled   *toggle
 	diagram   *diagram
@@ -44,16 +45,17 @@ func (p *overviewPage) build() fyne.CanvasObject {
 	p.notices = col(10)
 
 	p.mark = newTile("shield", 44, neutral)
-	p.headline = newText("", 20, colText, semibold, ellipsis)
+	p.headline = newText("", 20, colText, semibold, wrapped)
 	p.sub = newText("", 13, colMuted, regular, wrapped)
 	p.hint = small(newButton("hint", "", "", primary, nil))
+	p.hintRow = inset(0, 6, row(0, p.hint, grow(caption(""))))
 	p.pause = small(newButton("pause", "pause", "Pause", secondary, p.pauseOrResume))
 	p.enabled = newToggle("enabled", "Split tunneling", func(on bool) { p.run(ipc.Command{Op: ipc.OpEnable, Enabled: on}) })
 	p.diagram = newDiagram()
 	p.note = caption("")
 	p.verify = small(newButton("verify", "refresh-cw", "Check now", secondary, p.check))
 	hero := card(0, 0, col(0,
-		inset(20, 18, row(14, p.mark.Container, grow(col(2, p.headline, p.sub)), p.hint, p.pause, p.enabled)),
+		inset(20, 18, row(14, p.mark.Container, grow(col(2, p.headline, p.sub, p.hintRow)), p.pause, p.enabled)),
 		inset(20, 0, p.diagram.Container),
 		inset(0, 11, fixed(0, 0.5, caption(""))),
 		divider(),
@@ -63,7 +65,7 @@ func (p *overviewPage) build() fyne.CanvasObject {
 	p.site, p.app = newField("test-site", "example.com"), newField("test-app", "Any app")
 	p.site.in.OnSubmitted = func(string) { p.test(false) }
 	p.app.in.OnSubmitted = p.site.in.OnSubmitted
-	p.site.in.OnChanged = func(string) { p.testButtons() }
+	p.site.changed = p.testButtons
 	p.explain = newButton("test", "search", "Explain", primary, func() { p.test(false) })
 	p.connect = newButton("connect", "", "Try connecting", secondary, func() { p.test(true) })
 	p.testButtons()
@@ -110,10 +112,10 @@ func (p *overviewPage) render() {
 	p.mark.set(pic, t)
 	p.headline.set(head)
 	p.sub.set(sub)
-	p.hint.Hide()
+	p.hintRow.Hide()
 	p.renderNotices()
 
-	p.pause.Hidden = !s.Enabled || s.Tailscale.Phase != tailnet.Active && s.PausedUntil == nil
+	p.pause.Hidden = !s.Enabled || !s.Splitting() && s.PausedUntil == nil // nothing to pause
 	if s.PausedUntil != nil {
 		p.pause.set("play", "Resume")
 	} else {
@@ -124,9 +126,13 @@ func (p *overviewPage) render() {
 
 	note, c := "Asks 1.1.1.1 what your public address is, both ways.", colMuted
 	if v := s.Verified; v != nil && s.Tailscale.Phase == tailnet.Active {
-		note = "Both ways work and have different addresses. Checked at " + v.Time.Local().Format("15:04") + "."
-		if !v.OK() {
+		at := v.Time.Local().Format("15:04")
+		note = "Both ways work and have different addresses. Checked at " + at + "."
+		switch {
+		case !v.OK():
 			note, c = "The traffic is not split: one way does not work, or both have the same address.", colWarn
+		case len(p.faults()) > 0:
+			note = "Both ways worked when they were last checked, at " + at + "."
 		}
 	}
 	p.note.paint(c)
@@ -137,6 +143,24 @@ func (p *overviewPage) render() {
 	} else {
 		p.verify.set("refresh-cw", "Check now")
 	}
+}
+
+// fault is something that keeps sluice from working.
+type fault struct{ title, text string }
+
+// faults returns what is wrong, the worst first.
+func (p *overviewPage) faults() (out []fault) {
+	s := &p.s
+	if s.Problem != "" {
+		out = append(out, fault{"Connections cannot go around the exit node", s.Problem})
+	}
+	if s.Enabled && s.SystemProxy.Error != "" {
+		out = append(out, fault{"The system proxy settings could not be changed", s.SystemProxy.Error})
+	}
+	if s.Enabled && s.Tailscale.Phase == tailnet.Active && s.Tailscale.Offline {
+		out = append(out, fault{"The exit node is not responding", "Choose another one in Tailscale. Connections around the exit node still work."})
+	}
+	return out
 }
 
 // headlines describe the state, and the icon that stands for it.
@@ -161,19 +185,27 @@ func (p *overviewPage) headlines() (head, sub, pic string, t tone) {
 	case s.Untrusted:
 		return head, "You have not marked this network as trusted, so everything uses the exit node here.", pic, t
 	case s.Idle:
-		return head, "Everything uses the exit node. List a site or an app to send it over your normal connection.", pic, t
+		return "Nothing listed yet", "Everything uses the exit node. List a site or an app to send it over your normal connection.", pic, t
+	}
+	if f := p.faults(); len(f) > 0 {
+		return f[0].title, f[0].text, "circle-alert", danger
 	}
 	sub = "Everything uses the exit node, except what you list."
 	if s.Mode == rules.Include {
-		sub = "Only what you list uses the exit node."
+		sub = includes(s)
 	}
 	if !ok {
-		if s.Health() == ipc.Degraded && !s.Tailscale.Offline {
-			head = "Split tunneling works in part"
-		}
-		return head, sub, "triangle-alert", warning
+		return "Split tunneling works in part", sub, "triangle-alert", warning
 	}
 	return "Split tunneling is on", sub, "route", around
+}
+
+// includes says what uses the exit node in Include mode.
+func includes(s *ipc.State) string {
+	if s.Helper.Active {
+		return "Only what you list uses the exit node."
+	}
+	return "What you list uses the exit node, and so do apps that ignore the system proxy settings."
 }
 
 func (p *overviewPage) addRule() { p.show(p.view.rules) }
@@ -189,21 +221,16 @@ func (p *overviewPage) renderNotices() {
 	case splitting && s.Untrusted && s.Network.ID != "":
 		p.hint.set("", "Trust this network")
 		p.hint.tap = func() { p.view.settings.trust(true) }
-		p.hint.Show()
+		p.hintRow.Show()
 	case splitting && !s.Untrusted && s.Idle && s.Welcomed:
 		p.hint.set("plus", "Add a rule")
 		p.hint.tap = p.addRule
-		p.hint.Show()
+		p.hintRow.Show()
 	}
-	if s.Problem != "" {
-		p.notices.Add(banner(danger, "circle-alert", "Connections cannot go around the exit node", s.Problem))
-	}
-	if s.Enabled && s.SystemProxy.Error != "" {
-		p.notices.Add(banner(danger, "circle-alert", "The system proxy settings could not be changed", s.SystemProxy.Error))
-	}
-	if s.Enabled && s.Tailscale.Phase == tailnet.Active && s.Tailscale.Offline {
-		p.notices.Add(banner(warning, "triangle-alert", "The exit node is not responding",
-			"Choose another one in Tailscale. Connections around the exit node still work."))
+	for i, f := range p.faults() {
+		if i > 0 || !s.Splitting() { // otherwise it is the headline
+			p.notices.Add(banner(danger, "circle-alert", f.title, f.text))
+		}
 	}
 	for _, w := range s.Warnings {
 		p.notices.Add(banner(warning, "triangle-alert", w.Title, w.Text))
@@ -268,7 +295,7 @@ func (p *overviewPage) testButtons() {
 }
 
 func (p *overviewPage) test(try bool) {
-	target, app := p.site.value(), p.app.value()
+	sent, target, app := p.site.in.Text, p.site.value(), p.app.value()
 	if p.testing || target == "" {
 		return
 	}
@@ -283,11 +310,10 @@ func (p *overviewPage) test(try bool) {
 			p.testButtons()
 			if err != nil {
 				p.result.Hide()
-				p.site.fail(err.Error())
-			} else {
-				p.site.fail("")
-				p.showRoute(&r)
+				p.answered(p.site, sent, "", err.Error())
+				return
 			}
+			p.showRoute(&r)
 			p.view.render()
 		})
 	}()
@@ -330,7 +356,8 @@ func (p *overviewPage) showRoute(r *ipc.Route) {
 	p.result.Show()
 }
 
-// exitPlace returns where the exit node is, or its name.
+// exitPlace returns where the exit node is, and its name.
 func exitPlace(t tailnet.Status) string {
-	return cmp.Or(strings.TrimPrefix(strings.TrimSuffix(t.City+", "+t.Country, ", "), ", "), t.Exit)
+	parts := slices.DeleteFunc([]string{t.City, t.Country}, func(s string) bool { return s == "" })
+	return strings.Trim(strings.Join(parts, ", ")+" · "+t.Exit, " ·")
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -122,6 +123,9 @@ func open(t *testing.T, be *fakeBackend, dark bool, w, h float32) *user {
 	}
 	test.NewTempApp(t).Settings().SetTheme(look{force: &variant})
 	u := &user{t: t, be: be, w: test.NewTempWindow(t, nil), queue: make(chan func(), 100)}
+	if os.Getenv("SLUICE_GUI_PNG") != "" {
+		u.w.Canvas().(interface{ SetScale(float32) }).SetScale(2)
+	}
 	u.v = newView(be, u.w, func(fn func()) { u.queue <- fn })
 	u.w.Resize(fyne.NewSize(w, h))
 	return u
@@ -144,9 +148,6 @@ func (u *user) wait(what string, ok func() bool) {
 
 func (u *user) capture(path string) {
 	u.t.Helper()
-	if os.Getenv("SLUICE_GUI_PNG") != "" {
-		u.w.Canvas().(interface{ SetScale(float32) }).SetScale(2)
-	}
 	img := u.w.Canvas().Capture()
 	b := img.Bounds()
 	if b.Dx() < 100 || flat(img) {
@@ -266,6 +267,12 @@ func TestRender(t *testing.T) {
 	problem.Warnings = []ipc.Warning{{Title: "transmission-gtk seems to ignore the proxy settings", Text: "Its connections still use the exit node. Start it with \"sluice run\", or install the helper, to go around it."}}
 	problem.Update = &update.Release{Version: "9.9.9"}
 	problem.Verified.Direct = ipc.Address{Error: "no answer"}
+	proxyError := sample()
+	proxyError.SystemProxy.Error = "gsettings: exit status 1: no schemas installed"
+	offline := sample()
+	offline.Tailscale.Offline = true
+	untrusted := sample()
+	untrusted.Untrusted = true
 	helper := sample()
 	helper.Helper = ipc.Helper{Supported: true, Running: true, Active: true}
 	include := sample()
@@ -296,8 +303,20 @@ func TestRender(t *testing.T) {
 		"missing":        {s: missing, dark: true},
 		"problem":        {s: problem, h: 1100},
 		"lost":           {s: sample(), do: func(u *user) { u.v.lost = "sluice is not running"; u.v.err = "it went wrong"; u.v.render() }},
-		"rules":          {s: sample(), h: 1000, do: rulesPage},
-		"rules-dark":     {s: sample(), dark: true, do: rulesPage},
+		"proxy-error":    {s: proxyError, w: minWidth, h: minHeight},
+		"offline":        {s: offline, dark: true},
+		"untrusted":      {s: untrusted, w: minWidth, h: minHeight},
+		"rules-include":  {s: include, do: rulesPage},
+		"edit-small": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
+			rulesPage(u)
+			u.click("edit-" + u.v.s.Exclude[0].String())
+		}},
+		"no-apps": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) { rulesPage(u); u.v.apps = ipc.Apps{}; u.v.pickApp("Add an app", false, nil, nil) }},
+		"toast": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
+			u.v.toast("Removed "+entries()[2].Host+entries()[2].Host, func() {})
+		}},
+		"rules":      {s: sample(), h: 1000, do: rulesPage},
+		"rules-dark": {s: sample(), dark: true, do: rulesPage},
 		"rules-small": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
 			rulesPage(u)
 			u.enter("entry", "not a domain")
@@ -521,5 +540,195 @@ func TestQuickChanges(t *testing.T) {
 	u.click("undo")
 	if done := commands(4); done[3].Op != ipc.OpAdd || len(done[3].Rules) != len(group) {
 		t.Errorf("undo: %+v", done[3])
+	}
+}
+
+// gone reports whether a control is not on screen.
+func (u *user) gone(name string) bool { o, _ := u.find(name); return o == nil }
+
+func (u *user) key(k fyne.KeyName) {
+	if f := u.w.Canvas().Focused(); f != nil {
+		f.TypedKey(&fyne.KeyEvent{Name: k})
+	} else {
+		u.w.Canvas().OnTypedKey()(&fyne.KeyEvent{Name: k})
+	}
+}
+
+// TestOtherList checks that nothing chosen for one list ends up in another.
+func TestOtherList(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	s := sample()
+	other := s
+	other.Mode = rules.Include
+	u.v.set(s)
+	u.click("nav-rules")
+	for name, do := range map[string]func(){
+		"app":            func() { u.click("apps") },
+		"service":        func() { u.click("presets") },
+		"paste":          func() { u.v.rules.paste() },
+		"editor and app": func() { u.click("edit-" + s.Exclude[0].String()); u.click("edit-app-pick") },
+		"import":         func() { u.v.rules.paste(); u.v.rules.confirmImport([]config.Profile{{Name: "x"}}, nil) },
+	} {
+		do()
+		if len(u.v.dialogs) == 0 {
+			t.Fatalf("%s: no dialog", name)
+		}
+		u.v.set(s)
+		if len(u.v.dialogs) == 0 {
+			t.Errorf("%s: closed without a reason", name)
+		}
+		u.v.set(other)
+		if len(u.v.dialogs) > 0 || u.w.Canvas().Overlays().Top() != nil {
+			t.Errorf("%s: still open for another list", name)
+		}
+		u.v.set(s)
+	}
+}
+
+func TestLostConnection(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	u.v.set(sample())
+	u.v.overview.site.in.SetText("example.com")
+	u.v.lost = "sluice is not running"
+	u.v.render()
+	if !u.gone("enabled") || u.v.status.text.s != "Not connected" {
+		t.Error("the window still shows a state")
+	}
+	u.v.lost = ""
+	u.v.set(sample())
+	if u.gone("enabled") || u.v.overview.site.value() != "example.com" {
+		t.Error("the page did not come back as it was")
+	}
+}
+
+// TestTypedMeanwhile checks that a reply does not replace what was typed since.
+func TestTypedMeanwhile(t *testing.T) {
+	ack := sample()
+	be := &fakeBackend{state: &ack}
+	u := open(t, be, false, width, height)
+	u.v.set(sample())
+	u.click("nav-rules")
+	u.enter("entry", "one.example")
+	u.click("add")
+	u.enter("entry", "two.exam")
+	rev := u.v.s.Rev
+	u.wait("the reply", func() bool { return u.v.s.Rev > rev })
+	if got := u.v.rules.entry.in.Text; got != "two.exam" {
+		t.Errorf("the field has %q", got)
+	}
+	u.click("add")
+	u.wait("an empty field", func() bool { return u.v.rules.entry.in.Text == "" })
+
+	u.click("nav-settings")
+	u.click("tab-connection")
+	u.enter("dns", "192.0.2.1,192.0.2.2")
+	u.click("dns-save")
+	u.wait("the normalized text", func() bool { return u.v.settings.dns.in.Text == "192.0.2.1, 192.0.2.2" })
+}
+
+func TestForgetsHistory(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	s := sample()
+	u.v.set(s)
+	u.v.activity.entries, u.v.activity.frozen = entries(), true
+	s.History = false
+	u.v.set(s)
+	s.History = true
+	u.v.set(s)
+	u.click("nav-activity")
+	if p := u.v.activity; len(p.entries)+len(p.shown) > 0 || p.frozen {
+		t.Errorf("still knows %d connections", len(p.entries))
+	}
+}
+
+func TestKeyboard(t *testing.T) {
+	ack := sample()
+	u := open(t, &fakeBackend{state: &ack}, false, width, 1000)
+	u.v.set(sample())
+
+	// Changing a setting keeps the focus on it.
+	u.click("nav-settings")
+	u.click("tab-networks")
+	o, _ := u.find("trusted-only")
+	u.w.Canvas().Focus(o.(fyne.Focusable))
+	u.key(fyne.KeySpace)
+	u.wait("the change", func() bool { return u.v.s.TrustedOnly })
+	if now, _ := u.find("trusted-only"); u.w.Canvas().Focused() != now.(fyne.Focusable) || !now.(*toggle).on {
+		t.Error("the focus was lost")
+	}
+
+	// Escape closes one dialog after the other, whatever has the focus.
+	u.click("nav-rules")
+	u.click("edit-" + u.v.s.Exclude[0].String())
+	if e, ok := u.w.Canvas().Focused().(*entry); !ok || e.name != "edit-site" {
+		t.Error("the editor does not start at its first field")
+	}
+	u.click("edit-app-pick")
+	u.key(fyne.KeyEscape)
+	if len(u.v.dialogs) != 1 {
+		t.Fatalf("%d dialogs", len(u.v.dialogs))
+	}
+	o, _ = u.find("edit-except")
+	u.w.Canvas().Focus(o.(fyne.Focusable))
+	u.key(fyne.KeyEscape)
+	if len(u.v.dialogs) != 0 {
+		t.Error("Escape on a switch does not close the dialog")
+	}
+
+	// Controls that are off are left out.
+	u.click("nav-overview")
+	for range 40 {
+		u.w.Canvas().(interface{ FocusNext() }).FocusNext()
+		if b, ok := u.w.Canvas().Focused().(*button); ok && b.off {
+			t.Fatalf("%q is off, but got the focus", b.name)
+		}
+	}
+}
+
+// TestLongContent checks that buttons stay reachable in the smallest window.
+func TestLongContent(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, minWidth, minHeight)
+	s := sample()
+	long := strings.Repeat("long name ", 30)
+	s.Exclude = rules.List{{Site: "example.com", Group: long}, {Site: "example.org", Group: long}}
+	u.v.set(s)
+	inside := func(what, name string) {
+		t.Helper()
+		o, at := u.find(name)
+		if o == nil {
+			t.Fatalf("%s: no %q", what, name)
+		}
+		half := o.Size()
+		if at.X+half.Width/2 > minWidth || at.Y+half.Height/2 > minHeight || half.Width < 20 {
+			t.Errorf("%s: %q is at %v with %v", what, name, at, half)
+		}
+	}
+	u.click("nav-rules")
+	inside("a group", "remove-group-"+strings.ToLower(long))
+	u.v.toast("Removed "+long, func() {})
+	inside("a message", "undo")
+
+	profiles := []config.Profile{}
+	for range 65 {
+		profiles = append(profiles, config.Profile{Name: "A profile with a name"})
+	}
+	u.v.rules.confirmImport(profiles, nil)
+	inside("an import", "confirm")
+	inside("an import", "close")
+	u.v.closeDialog()
+	u.click("edit-" + s.Exclude[0].String())
+	u.click("edit-save")
+	inside("the editor", "edit-save")
+}
+
+func TestAppsArriveLate(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, width, height)
+	u.v.set(sample())
+	u.click("nav-rules")
+	u.click("apps")
+	u.v.setApps(ipc.Apps{Running: []string{"/usr/bin/foo"}})
+	u.key(fyne.KeyReturn)
+	if c := u.command(); c.Op != ipc.OpAdd || c.Rules[0].App != "/usr/bin/foo" {
+		t.Errorf("choosing: %+v", c)
 	}
 }

@@ -24,11 +24,14 @@ type activityPage struct {
 	shown   []proxy.Entry // those that match
 	filter  string        // all, normal, exit, failed
 	frozen  bool
+	asking  bool // a request is running
+	known   bool // there was an answer
+	gen     int  // counts how often the entries were forgotten
 
 	inspect *toggle
 	search  *entry
 	freeze  *button
-	list    *widget.List
+	list    *keyList
 	empty   *text
 	off     *fyne.Container // instead of the rest, without a history
 	on      *fyne.Container
@@ -39,14 +42,13 @@ func (p *activityPage) build() fyne.CanvasObject {
 	p.inspect = newToggle("inspect", "Show all connections", func(on bool) { p.run(ipc.Command{Op: ipc.OpInspect, Enabled: on}) })
 	filter := newSegments("filter", func(f string) { p.filter = f; p.fill() },
 		"all", "All", "normal", "Normal", "exit", "Exit node", "failed", "Failed")
-	p.search = newEntry("activity-search", "Search")
-	p.search.OnChanged = func(string) { p.fill() }
+	p.search = newSearch("activity-search", "Search", func(string) { p.fill() })
 	p.freeze = newButton("freeze", "pause", "Freeze", secondary, func() {
 		p.frozen = !p.frozen
 		p.view.render()
 		p.refresh()
 	})
-	p.list = widget.NewList(
+	p.list = newList(
 		func() int { return len(p.shown) },
 		func() fyne.CanvasObject { return newEntryRow(p) },
 		func(i widget.ListItemID, o fyne.CanvasObject) { o.(*entryRow).set(p.shown[i]) },
@@ -57,7 +59,7 @@ func (p *activityPage) build() fyne.CanvasObject {
 	p.on = col(14,
 		card(0, 0, setting("Show all connections", "By default, only connections that your rules are about come to sluice. "+
 			"This asks programs that follow the system proxy settings to send it all of them, until sluice quits.", p.inspect)),
-		tools, card(6, 6, onTop(center(p.empty), p.list)))
+		tools, card(6, 6, onTop(center(p.empty), plain(p.list))))
 	p.on.Layout = colLayout{gap: 14, fill: true}
 	p.off = col(0, banner(neutral, "info", "The history is off", "It remembers the latest connections in memory, until sluice quits.",
 		action{"history-on", "Turn on", func() { p.configure(func(s *config.Settings) { s.History = true }) }}))
@@ -77,29 +79,44 @@ func (p *activityPage) render() {
 
 // refresh asks for the latest connections.
 func (p *activityPage) refresh() {
-	if p.frozen || !p.s.History {
+	if p.frozen || p.asking || p.lost != "" || !p.loaded || !p.s.History {
 		return
 	}
+	p.asking = true
+	gen := p.gen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if list, err := p.be.Activity(ctx); err == nil {
-			slices.Reverse(list)
-			p.post(func() {
-				if !p.frozen && !slices.Equal(list, p.entries) { // it may have been meanwhile
-					p.entries = list
-					p.fill()
-				}
-			})
-		}
+		list, err := p.be.Activity(ctx)
+		slices.Reverse(list)
+		p.post(func() {
+			p.asking = false
+			if err != nil || p.frozen || gen != p.gen { // it may have been meanwhile
+				return
+			}
+			if !p.known || !slices.Equal(list, p.entries) {
+				p.entries, p.known = list, true
+				p.fill()
+			}
+		})
 	}()
+}
+
+// forget drops the connections, as the main process does when the history is
+// switched off.
+func (p *activityPage) forget() {
+	p.entries, p.shown, p.frozen, p.known = nil, nil, false, false
+	p.gen++
 }
 
 func (p *activityPage) fill() {
 	p.shown = p.filtered()
 	text := "No connections yet."
-	if len(p.entries) > 0 {
+	switch {
+	case len(p.entries) > 0:
 		text = "No connection matches."
+	case !p.known:
+		text = "Loading…"
 	}
 	p.empty.set(text)
 	p.empty.Hidden = len(p.shown) > 0
@@ -174,16 +191,13 @@ func (r *entryRow) set(e proxy.Entry) {
 		r.tile.set("globe", neutral)
 	}
 	if e.Error != "" {
-		sub, c = e.Error, colDanger
+		sub, c = "Failed: "+e.Error, colDanger
 	}
 	r.sub.paint(c)
 	r.sub.set(sub)
-	switch {
-	case e.Error != "":
-		r.way.set("Failed", danger)
-	case e.Bypass:
+	if e.Bypass {
 		r.way.set("Normal", around)
-	default:
+	} else {
 		r.way.set("Exit node", through)
 	}
 	r.down.set("↓ " + size(e.Down))

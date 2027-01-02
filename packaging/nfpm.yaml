@@ -12,9 +12,19 @@ homepage: https://github.com/madrazaldi/sluice
 license: MIT
 suggests:
   - nftables
+# Only the window needs these, so that servers can do without them. On arm64, it
+# uses OpenGL ES.
+overrides:
+  deb:
+    recommends: [libgl1, libgles2, libx11-6, libxcursor1, libxi6, libxinerama1, libxrandr2, libxxf86vm1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0]
+  rpm:
+    recommends: [libglvnd-glx, libglvnd-gles, libX11, libXcursor, libXi, libXinerama, libXrandr, libXxf86vm, libwayland-client, libwayland-cursor, libwayland-egl, libxkbcommon]
 contents:
   - src: dist/linux-${ARCH}/sluice
     dst: /usr/bin/sluice
+    expand: true
+  - src: dist/linux-${ARCH}/sluice-window
+    dst: /usr/bin/sluice-window
     expand: true
   - src: packaging/sluice.desktop
     dst: /usr/share/applications/sluice.desktop
@@ -24,6 +34,10 @@ contents:
     dst: /usr/share/sluice/apparmor
   - src: LICENSE
     dst: /usr/share/licenses/sluice/LICENSE
+  - src: internal/gui/assets/fonts/LICENSE
+    dst: /usr/share/licenses/sluice/LICENSE.inter
+  - src: internal/gui/assets/icons/LICENSE
+    dst: /usr/share/licenses/sluice/LICENSE.lucide
 scripts:
   postinstall: packaging/postinstall.sh
   preremove: packaging/preremove.sh

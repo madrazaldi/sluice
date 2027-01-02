@@ -10,10 +10,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 VERSION="${VERSION:-}"
 set --
 for arch in ${ARCHS:-$(go env GOARCH)}; do
-	CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" make build VERSION="$VERSION" OUT="dist/sluice-darwin-$arch"
-	set -- "$@" "dist/sluice-darwin-$arch"
+	CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" make build VERSION="$VERSION" OUT="dist/darwin-$arch/sluice"
+	set -- "$@" "dist/darwin-$arch/sluice"
 done
 lipo -create -output "$app/Contents/MacOS/sluice" "$@"
+# The paths of the other program only differ at the end.
+for file; do
+	set -- "$@" "$file-window"
+	shift
+done
+lipo -create -output "$app/Contents/MacOS/sluice-window" "$@"
 go run ./scripts/icon "$iconset"
 iconutil -c icns -o "$app/Contents/Resources/sluice.icns" "$iconset"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -33,9 +39,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 # An ad-hoc signature is enough to run it on the Mac that built it. IDENTITY is
 # the name of a Developer ID certificate.
-if [ -n "${IDENTITY:-}" ]; then
-	codesign --force --options runtime --timestamp --sign "$IDENTITY" "$app"
-else
-	codesign --force --sign - "$app"
-fi
+for code in "$app/Contents/MacOS/sluice-window" "$app"; do
+	if [ -n "${IDENTITY:-}" ]; then
+		codesign --force --options runtime --timestamp --sign "$IDENTITY" "$code"
+	else
+		codesign --force --sign - "$code"
+	fi
+done
 echo "built $app"

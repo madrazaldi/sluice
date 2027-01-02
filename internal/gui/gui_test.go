@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,7 +23,11 @@ import (
 	"github.com/madrazaldi/sluice/internal/tailnet"
 	"github.com/madrazaldi/sluice/internal/update"
 
-	shirei "go.hasen.dev/shirei"
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 )
 
 // fakeBackend remembers the commands.
@@ -98,15 +104,156 @@ func entries() (out []proxy.Entry) {
 	return out
 }
 
-// TestRender draws the window headlessly in its main states. Set
+// user looks at a window and uses it like a person would. Results of commands
+// arrive when it waits, so that the window only ever runs on the test's thread.
+type user struct {
+	t     *testing.T
+	v     *view
+	be    *fakeBackend
+	w     fyne.Window
+	queue chan func()
+}
+
+func open(t *testing.T, be *fakeBackend, dark bool, w, h float32) *user {
+	t.Helper()
+	variant := theme.VariantLight
+	if dark {
+		variant = theme.VariantDark
+	}
+	test.NewTempApp(t).Settings().SetTheme(look{force: &variant})
+	u := &user{t: t, be: be, w: test.NewTempWindow(t, nil), queue: make(chan func(), 100)}
+	u.v = newView(be, u.w, func(fn func()) { u.queue <- fn })
+	u.w.Resize(fyne.NewSize(w, h))
+	return u
+}
+
+// wait handles results until ok.
+func (u *user) wait(what string, ok func() bool) {
+	u.t.Helper()
+	timeout := time.After(5 * time.Second)
+	for !ok() {
+		select {
+		case fn := <-u.queue:
+			fn()
+		case <-time.After(5 * time.Millisecond):
+		case <-timeout:
+			u.t.Fatalf("waited in vain: %s", what)
+		}
+	}
+}
+
+func (u *user) capture(path string) {
+	u.t.Helper()
+	if os.Getenv("SLUICE_GUI_PNG") != "" {
+		u.w.Canvas().(interface{ SetScale(float32) }).SetScale(2)
+	}
+	img := u.w.Canvas().Capture()
+	b := img.Bounds()
+	if b.Dx() < 100 || flat(img) {
+		u.t.Errorf("%s: suspiciously empty image", path)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		u.t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		u.t.Fatal(err)
+	}
+}
+
+func flat(img image.Image) bool {
+	b, colors := img.Bounds(), map[[3]uint32]bool{}
+	for y := b.Min.Y; y < b.Max.Y; y += 3 {
+		for x := b.Min.X; x < b.Max.X; x += 3 {
+			r, g, b, _ := img.At(x, y).RGBA()
+			colors[[3]uint32{r, g, b}] = true
+		}
+	}
+	return len(colors) < 20
+}
+
+// objects calls fn for everything visible, with its position in the window.
+func objects(o fyne.CanvasObject, at fyne.Position, fn func(fyne.CanvasObject, fyne.Position)) {
+	if o == nil || !o.Visible() {
+		return
+	}
+	at = at.Add(o.Position())
+	fn(o, at)
+	var children []fyne.CanvasObject
+	switch o := o.(type) {
+	case *fyne.Container:
+		children = o.Objects
+	case fyne.Widget:
+		children = test.WidgetRenderer(o).Objects()
+	}
+	for _, c := range children {
+		objects(c, at, fn)
+	}
+}
+
+func (u *user) top() fyne.CanvasObject {
+	if o := u.w.Canvas().Overlays().Top(); o != nil {
+		return o
+	}
+	return u.w.Content()
+}
+
+// find returns the control with a name, and where its middle is.
+func (u *user) find(name string) (found fyne.CanvasObject, at fyne.Position) {
+	objects(u.top(), fyne.Position{}, func(o fyne.CanvasObject, pos fyne.Position) {
+		if t, ok := o.(interface{ tag() string }); ok && t.tag() == name {
+			found, at = o, pos.AddXY(o.Size().Width/2, o.Size().Height/2)
+		}
+	})
+	return found, at
+}
+
+func (u *user) click(name string) {
+	u.t.Helper()
+	o, at := u.find(name)
+	if o == nil {
+		u.t.Fatalf("no control %q", name)
+	}
+	test.TapCanvas(u.w.Canvas(), at)
+}
+
+func (u *user) enter(name, text string) {
+	u.t.Helper()
+	o, _ := u.find(name)
+	e, ok := o.(*entry)
+	if !ok {
+		u.t.Fatalf("no text field %q", name)
+	}
+	u.w.Canvas().Focus(e)
+	e.SetText("")
+	test.Type(e, text)
+}
+
+// command returns the command that the last action caused.
+func (u *user) command() (c ipc.Command) {
+	u.t.Helper()
+	u.wait("a command", func() bool {
+		u.be.mu.Lock()
+		defer u.be.mu.Unlock()
+		if len(u.be.done) > 1 {
+			u.t.Fatalf("more than one command: %+v", u.be.done)
+		}
+		if len(u.be.done) == 0 {
+			return false
+		}
+		c, u.be.done = u.be.done[0], nil
+		return true
+	})
+	return c
+}
+
+// TestRender draws the window without a screen, in its main states. Set
 // SLUICE_GUI_PNG to a directory to keep the images.
 func TestRender(t *testing.T) {
 	dir := os.Getenv("SLUICE_GUI_PNG")
 	if dir == "" {
 		dir = t.TempDir()
-	}
-	if !shirei.WaitForSystemFontScan() {
-		t.Log("system fonts are still loading; text may be missing")
 	}
 	idle := sample()
 	idle.Idle, idle.Exclude, idle.Verified, idle.Welcomed = true, rules.List{}, nil, false
@@ -121,118 +268,120 @@ func TestRender(t *testing.T) {
 	problem.Verified.Direct = ipc.Address{Error: "no answer"}
 	helper := sample()
 	helper.Helper = ipc.Helper{Supported: true, Running: true, Active: true}
+	include := sample()
+	include.Mode, include.Include = rules.Include, rules.List{{Site: "example.com"}}
+	v6 := include
+	v6.Verified = &ipc.Verification{Exit: ipc.Address{IP: "2001:db8:1234:5678:9abc:def0:1234:5678", Country: "CH"}, Direct: ipc.Address{IP: "2001:db8:ffff:5678:9abc:def0:1234:5678", Country: "ID"}}
+	tab := func(name string) func(*user) {
+		return func(u *user) { u.click("nav-settings"); u.click("tab-" + name) }
+	}
+	explained := func(u *user) {
+		u.v.overview.site.in.SetText("https://www.example.com")
+		u.v.overview.showRoute(&ipc.Route{Host: "www.example.com", Decision: rules.Decision{Bypass: true, Reason: "site example.com is listed"}, Proxied: true, DNS: "192.0.2.53", Tried: true, Address: "192.0.2.1:443", Millis: 23})
+		u.v.render()
+	}
+	rulesPage := func(u *user) { u.click("nav-rules") }
+	activityPage := func(u *user) { u.v.activity.entries = entries(); u.click("nav-activity") }
 	for name, c := range map[string]struct {
 		s    ipc.State
 		dark bool
-		w, h int
-		mod  func(*view)
+		w, h float32
+		do   func(*user)
 	}{
-		"overview": {s: sample(), mod: func(v *view) {
-			v.target = "https://www.example.com"
-			v.route = &ipc.Route{Host: "www.example.com", Decision: rules.Decision{Bypass: true, Reason: "site example.com is listed"}, DNS: "192.0.2.53", Tried: true, Address: "192.0.2.1:443", Millis: 23}
+		"overview":       {s: sample(), h: 900, do: explained},
+		"overview-dark":  {s: sample(), dark: true, h: 900, do: explained},
+		"overview-small": {s: v6, w: minWidth, h: minHeight},
+		"idle":           {s: idle, h: 900},
+		"offers":         {s: offers, w: minWidth},
+		"missing":        {s: missing, dark: true},
+		"problem":        {s: problem, h: 1100},
+		"lost":           {s: sample(), do: func(u *user) { u.v.lost = "sluice is not running"; u.v.err = "it went wrong"; u.v.render() }},
+		"rules":          {s: sample(), h: 1000, do: rulesPage},
+		"rules-dark":     {s: sample(), dark: true, do: rulesPage},
+		"rules-small": {s: sample(), w: minWidth, h: minHeight, do: func(u *user) {
+			rulesPage(u)
+			u.enter("entry", "not a domain")
+			u.click("add")
 		}},
-		"overview-dark": {s: sample(), dark: true},
-		"idle":          {s: idle},
-		"offers":        {s: offers, w: 640},
-		"missing":       {s: missing, dark: true},
-		"problem":       {s: problem, h: 900},
-		"rules":         {s: sample(), h: 1000, mod: func(v *view) { v.page = ruleList }},
-		"rules-dark":    {s: sample(), dark: true, mod: func(v *view) { v.page = ruleList }},
-		"rules-empty":   {s: idle, mod: func(v *view) { v.page = ruleList }},
-		"rules-edit": {s: sample(), w: 640, mod: func(v *view) {
-			v.page = ruleList
-			v.editing = &v.s.Exclude[1]
-			v.edited = v.s.Exclude[1]
-			v.entry, v.entryErr = "not a domain", `"not a domain" is not a valid domain`
+		"rules-empty": {s: idle, do: rulesPage},
+		"rules-edit": {s: sample(), do: func(u *user) {
+			rulesPage(u)
+			u.click("edit-" + u.v.s.Exclude[1].String())
 		}},
-		"rules-paste":   {s: sample(), mod: func(v *view) { v.page, v.pasting, v.pasteErr = ruleList, true, `"x y" is not valid` }},
-		"rules-confirm": {s: sample(), mod: func(v *view) { v.page, v.confirmMode = ruleList, true }},
-		"activity":      {s: sample(), mod: func(v *view) { v.page, v.entries = activity, entries() }},
-		"activity-dark": {s: sample(), dark: true, w: 640, mod: func(v *view) { v.page, v.entries = activity, entries() }},
-		"settings": {s: sample(), h: 1900, mod: func(v *view) {
-			v.page = settings
-			v.checks = []ipc.Check{{Name: "Tailscale", Level: ipc.Good, Detail: "running"}, {Name: "Local network", Level: ipc.Warn, Detail: "cut off by the exit node", Fix: "tailscale set --exit-node-allow-lan-access"}}
+		"rules-paste":      {s: sample(), dark: true, do: func(u *user) { rulesPage(u); u.v.rules.paste() }},
+		"rules-confirm":    {s: sample(), do: func(u *user) { rulesPage(u); u.click("mode-include") }},
+		"rules-service":    {s: sample(), do: func(u *user) { rulesPage(u); u.click("presets") }},
+		"activity":         {s: sample(), do: activityPage},
+		"activity-small":   {s: sample(), dark: true, w: minWidth, do: activityPage},
+		"settings":         {s: sample(), do: tab("general")},
+		"networks":         {s: sample(), do: tab("networks")},
+		"networks-small":   {s: sample(), dark: true, w: minWidth, do: tab("networks")},
+		"profiles":         {s: sample(), do: tab("profiles")},
+		"connection":       {s: sample(), h: 1000, do: tab("connection")},
+		"connection-small": {s: helper, dark: true, w: minWidth, h: 1100, do: tab("connection")},
+		"diagnosis": {s: sample(), do: func(u *user) {
+			u.v.settings.checks = []ipc.Check{{Name: "Tailscale", Level: ipc.Good, Detail: "running"}, {Name: "Local network", Level: ipc.Warn, Detail: "cut off by the exit node", Fix: "tailscale set --exit-node-allow-lan-access"}}
+			tab("diagnosis")(u)
 		}},
-		"settings-small": {s: helper, dark: true, w: 640, h: 1700, mod: func(v *view) { v.page = settings }},
 	} {
-		v := newView(&fakeBackend{}, func() bool { return c.dark })
-		v.set(c.s)
-		v.setApps(ipc.Apps{Running: []string{"/usr/bin/foo"}})
-		if c.mod != nil {
-			c.mod(v)
-		}
-		path := filepath.Join(dir, name+".png")
-		if err := shirei.RenderToPNG(path, cmp.Or(c.w, width), cmp.Or(c.h, height), v.frame); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if st, err := os.Stat(path); err != nil || st.Size() < 10_000 {
-			t.Errorf("%s: suspiciously empty image (%v)", name, err)
-		}
+		t.Run(name, func(t *testing.T) {
+			u := open(t, &fakeBackend{}, c.dark, cmp.Or(c.w, width), cmp.Or(c.h, height))
+			u.v.set(c.s)
+			u.v.setApps(ipc.Apps{Running: []string{"/usr/bin/foo"}})
+			if c.do != nil {
+				c.do(u)
+			}
+			u.capture(filepath.Join(dir, name+".png"))
+		})
 	}
 }
 
-// user clicks and types like a person would.
-type user struct {
-	t  *testing.T
-	v  *view
-	be *fakeBackend
-	at shirei.Vec2
-}
-
-func (u *user) frame(action shirei.MouseAction, text string) {
-	shirei.GetHost().WindowSize = shirei.Vec2{width, 1600}
-	shirei.GetHost().WindowFocused = true
-	in, fi := shirei.GetInputState(), shirei.GetFrameInput()
-	fi.Motion = shirei.Vec2Sub(u.at, in.MousePoint)
-	in.MousePoint, in.MouseButton = u.at, shirei.MousePrimary
-	fi.Mouse, fi.Text = action, text
-	shirei.RunFrameFn(func() {
-		shirei.ModAttrs(shirei.NoAnimate)
-		u.v.frame()
-	})
-}
-
-func (u *user) click(name string) {
-	u.t.Helper()
-	u.frame(0, "")
-	u.frame(0, "")
-	n, ok := shirei.QueryContainer(name)
-	if !ok {
-		u.t.Fatalf("no control %q", name)
+// TestFits checks that no text runs out of the window or over its neighbor at
+// the smallest size.
+func TestFits(t *testing.T) {
+	u := open(t, &fakeBackend{}, false, minWidth, minHeight)
+	u.v.set(sample())
+	u.v.activity.entries = entries()
+	for _, place := range []string{"nav-overview", "nav-rules", "nav-activity", "nav-settings", "tab-networks", "tab-profiles", "tab-connection", "tab-diagnosis"} {
+		u.click(place)
+		objects(u.w.Content(), fyne.Position{}, func(o fyne.CanvasObject, at fyne.Position) {
+			if s, ok := o.(*text); ok && s.flow == oneLine && s.Size().Width > 0 && s.measure(s.s) > s.Size().Width+1 {
+				t.Errorf("%s: %q needs %.0f, but has %.0f", place, s.s, s.measure(s.s), s.Size().Width)
+			}
+			if c, ok := o.(*canvas.Text); ok && c.Text != "" && at.X+c.MinSize().Width > minWidth {
+				t.Errorf("%s: %q runs out of the window", place, c.Text)
+			}
+			if c, ok := o.(*canvas.Text); ok && c.Text != "" && at.X < railWidth {
+				t.Errorf("%s: %q is in the narrow navigation", place, c.Text)
+			}
+		})
 	}
-	u.at = shirei.Vec2{n.Rect.Origin[0] + n.Rect.Size[0]/2, n.Rect.Origin[1] + n.Rect.Size[1]/2}
-	u.frame(0, "")
-	u.frame(shirei.MouseClick, "")
-	u.frame(shirei.MouseRelease, "")
-	u.frame(0, "")
 }
 
-// command returns the command that the last action caused.
-func (u *user) command() ipc.Command {
-	u.t.Helper()
-	for range 200 {
-		u.be.mu.Lock()
-		done := u.be.done
-		u.be.done = nil
-		u.be.mu.Unlock()
-		if len(done) > 1 {
-			u.t.Fatalf("more than one command: %+v", done)
-		}
-		if len(done) == 1 {
-			return done[0]
-		}
-		time.Sleep(5 * time.Millisecond)
+func TestText(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(look{})
+	s := newText("one two three averyveryverylongwordwithoutanyspace", 14, colText, regular, wrapped)
+	lines := s.layoutLines(80)
+	if len(lines) < 4 || s.heightFor(80) != float32(len(lines))*s.lineHeight() {
+		t.Errorf("lines: %q", lines)
 	}
-	u.t.Fatal("no command")
-	return ipc.Command{}
+	for _, l := range lines {
+		if s.measure(l) > 81 {
+			t.Errorf("%q is too long", l)
+		}
+	}
+	s = newText("one two three", 14, colText, regular, ellipsis)
+	if l := s.layoutLines(50); len(l) != 1 || s.measure(l[0]) > 51 || l[0] == s.s {
+		t.Errorf("cut off: %q", l)
+	}
+	if h := heightOf(container.New(rowLayout{stack: 100}, body("a"), body("b")), 50); h != 2*body("a").lineHeight() {
+		t.Errorf("a narrow row does not stack: %v", h)
+	}
 }
 
 func TestInteraction(t *testing.T) {
-	shirei.InitFontSubsystem()
-	shirei.ResetInputSession()
-	defer shirei.ResetInputSession()
 	be := &fakeBackend{}
-	u := &user{t: t, v: newView(be, func() bool { return false }), be: be}
+	u := open(t, be, false, width, 1400)
 	s := sample()
 	s.Update = nil
 	u.v.set(s)
@@ -242,14 +391,19 @@ func TestInteraction(t *testing.T) {
 	if c := u.command(); c.Op != ipc.OpEnable || c.Enabled {
 		t.Errorf("switching off: %+v", c)
 	}
+	// The command failed, so the switch goes back and the error is shown.
+	u.wait("the error", func() bool { return u.v.err != "" })
+	if o, _ := u.find("enabled"); !o.(*toggle).on {
+		t.Error("the switch does not show the actual state")
+	}
+	u.click("dismiss")
 	u.click("verify")
 	if c := u.command(); c.Op != ipc.OpVerify {
 		t.Errorf("verifying: %+v", c)
 	}
 
 	u.click("nav-rules")
-	u.click("entry")
-	u.frame(0, "new.example @firefox")
+	u.enter("entry", "new.example @firefox")
 	u.click("add")
 	if c := u.command(); c.Op != ipc.OpAdd || len(c.Rules) != 1 || c.Rules[0].Site != "new.example" || c.Rules[0].App != "firefox" {
 		t.Errorf("adding: %+v", c)
@@ -273,20 +427,37 @@ func TestInteraction(t *testing.T) {
 		t.Errorf("editing: %+v", c)
 	}
 	// What is being edited must not end up in another profile.
-	u.v.editing = &first
 	u.v.set(s)
-	if u.v.editing == nil {
+	if o, _ := u.find("edit-save"); o == nil {
 		t.Error("an unrelated change ended the editing")
 	}
 	other := s
 	other.Config.Profile.Name = "Other"
 	u.v.set(other)
-	if u.v.editing != nil {
+	if o, _ := u.find("edit-save"); o != nil {
 		t.Error("still editing a rule of the previous profile")
 	}
 	u.v.set(s)
 
+	// Switching to an empty list needs a confirmation.
+	u.click("mode-include")
+	u.click("cancel")
+	u.click("mode-include")
+	u.click("confirm")
+	if c := u.command(); c.Op != ipc.OpMode || c.Mode != rules.Include {
+		t.Errorf("switching the mode: %+v", c)
+	}
+
+	u.wait("the mode", func() bool { return !u.v.rules.switching })
+	u.click("presets")
+	u.enter("pick-search", "netfl")
+	u.w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	if c := u.command(); c.Op != ipc.OpPreset || c.Name != "Netflix" || c.Mode != rules.Exclude {
+		t.Errorf("adding a service: %+v", c)
+	}
+
 	u.click("nav-settings")
+	u.click("tab-networks")
 	u.click("trusted-only")
 	if c := u.command(); c.Op != ipc.OpConfigure || !c.Settings.TrustedOnly || len(c.Settings.Networks) != 2 {
 		t.Errorf("configuring: %+v", c)
@@ -303,35 +474,27 @@ func TestInteraction(t *testing.T) {
 }
 
 func TestQuickChanges(t *testing.T) {
-	shirei.InitFontSubsystem()
-	shirei.ResetInputSession()
-	defer shirei.ResetInputSession()
-	s := sample()
-	ack := sample()
+	s, ack := sample(), sample()
 	be := &fakeBackend{state: &ack}
-	u := &user{t: t, v: newView(be, func() bool { return false }), be: be}
+	u := open(t, be, false, width, 1400)
 	u.v.set(s)
-	wait := func(n int) []ipc.Command {
+	commands := func(n int) []ipc.Command {
 		t.Helper()
-		for range 200 {
-			u.frame(0, "")
+		var done []ipc.Command
+		u.wait("commands", func() bool {
 			be.mu.Lock()
-			done := slices.Clone(be.done)
+			done = slices.Clone(be.done)
 			be.mu.Unlock()
-			if len(done) >= n && !u.v.changing {
-				return done
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatal("no command")
-		return nil
+			return len(done) >= n && !u.v.changing
+		})
+		return done
 	}
 
 	// The second change must not undo the first.
 	on, hist := !s.TrustedOnly, !s.History
 	u.v.configure(func(c *config.Settings) { c.TrustedOnly = on })
 	u.v.configure(func(c *config.Settings) { c.History = hist })
-	wait(2)
+	commands(2)
 	if u.v.s.TrustedOnly != on || u.v.s.History != hist {
 		t.Errorf("after two changes: %+v", u.v.s.Settings)
 	}
@@ -351,11 +514,12 @@ func TestQuickChanges(t *testing.T) {
 	if len(group) < 2 {
 		t.Fatal("the sample needs a larger group")
 	}
-	u.v.search = group[0].String()
+	u.enter("search", group[0].String())
 	u.click("remove-group-spotify")
-	wait(3)
+	commands(3)
+	u.wait("the message", func() bool { o, _ := u.find("undo"); return o != nil })
 	u.click("undo")
-	if done := wait(4); done[3].Op != ipc.OpAdd || len(done[3].Rules) != len(group) {
+	if done := commands(4); done[3].Op != ipc.OpAdd || len(done[3].Rules) != len(group) {
 		t.Errorf("undo: %+v", done[3])
 	}
 }

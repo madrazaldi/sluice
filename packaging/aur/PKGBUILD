@@ -6,7 +6,7 @@ pkgdesc="Split tunneling for Tailscale exit nodes"
 arch=(x86_64 aarch64)
 url="https://github.com/madrazaldi/sluice"
 license=(MIT)
-depends=(tailscale)
+depends=(tailscale libglvnd libx11 libxcursor libxi libxinerama libxrandr libxxf86vm libxkbcommon wayland)
 makedepends=(go git)
 optdepends=("nftables: for the helper, which catches apps that ignore the proxy settings")
 provides=(sluice)
@@ -29,7 +29,10 @@ build() {
 package() {
 	cd sluice
 	install -Dm755 dist/sluice "$pkgdir/usr/bin/sluice"
+	install -Dm755 dist/sluice-window "$pkgdir/usr/bin/sluice-window"
 	install -Dm644 packaging/sluice.desktop "$pkgdir/usr/share/applications/sluice.desktop"
 	install -Dm644 dist/sluice.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/sluice.png"
 	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sluice-git/LICENSE"
+	install -Dm644 internal/gui/assets/fonts/LICENSE "$pkgdir/usr/share/licenses/sluice-git/LICENSE.inter"
+	install -Dm644 internal/gui/assets/icons/LICENSE "$pkgdir/usr/share/licenses/sluice-git/LICENSE.lucide"
 }

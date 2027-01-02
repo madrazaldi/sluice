@@ -30,7 +30,7 @@ fi
 "$bin" doctor || true # there is no Tailscale
 "$bin" # a second launch opens the settings window
 sleep 6
-pgrep -f "MacOS/sluice settings" > /dev/null || { echo "no settings window"; exit 1; }
+pgrep -f "MacOS/sluice-window" > /dev/null || { echo "no settings window"; exit 1; }
 screencapture -x dist/screenshots/desktop.png || echo "no screenshot"
 "$bin" quit
 for _ in $(seq 10); do

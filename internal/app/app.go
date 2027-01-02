@@ -628,16 +628,32 @@ func (a *App) servePAC(w http.ResponseWriter, r *http.Request) {
 	w.Write(pac)
 }
 
-// OpenSettings shows the settings window. It is a separate process, because the
-// window and the tray icon both need the process's main thread. An open window
-// is replaced, which reliably brings it to the front.
-func (a *App) OpenSettings() error {
+// Window returns the program that shows the settings window, which is installed
+// next to this one.
+func Window() (string, error) {
 	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if self, err = filepath.EvalSymlinks(self); err != nil {
+		return "", err
+	}
+	window := filepath.Join(filepath.Dir(self), "sluice-window")
+	if _, err := os.Stat(window); err != nil {
+		return "", fmt.Errorf("the settings window is not installed: %w", err)
+	}
+	return window, nil
+}
+
+// OpenSettings shows the settings window. An open window is replaced, which
+// reliably brings it to the front.
+func (a *App) OpenSettings() error {
+	window, err := Window()
 	if err != nil {
 		return err
 	}
 	a.closeWindow()
-	cmd := exec.Command(self, "settings")
+	cmd := exec.Command(window)
 	cmd.Env = append(os.Environ(), "SLUICE_DIR="+filepath.Dir(a.store.Path("x")))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	a.windowMu.Lock()

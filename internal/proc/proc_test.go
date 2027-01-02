@@ -2,6 +2,7 @@ package proc
 
 import (
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,13 +33,16 @@ func TestLookupSelf(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		client := uint16(c.LocalAddr().(*net.TCPAddr).Port)
-		server := uint16(ln.Addr().(*net.TCPAddr).Port)
+		client := c.LocalAddr().(*net.TCPAddr).AddrPort()
+		server := ln.Addr().(*net.TCPAddr).AddrPort()
 		if got := Lookup(client, server); !slices.Contains(got.Paths, self) {
 			t.Errorf("%s: Lookup = %q; want to contain %q", network, got.Paths, self)
 		}
-		if got := Lookup(client, 1); len(got.Paths) != 0 {
+		if got := Lookup(client, netip.AddrPortFrom(server.Addr(), 1)); len(got.Paths) != 0 {
 			t.Errorf("%s: wrong server port matched %q", network, got.Paths)
+		}
+		if other := netip.MustParseAddrPort("127.0.0.9:80"); len(Lookup(client, netip.AddrPortFrom(other.Addr(), server.Port())).Paths) != 0 {
+			t.Errorf("%s: wrong server address matched", network)
 		}
 		if got := Running(); len(got) == 0 {
 			t.Errorf("%s: Running is empty", network)
@@ -55,6 +59,6 @@ func BenchmarkLookup(b *testing.B) {
 	}
 	defer c.Close()
 	for b.Loop() {
-		Lookup(uint16(c.LocalAddr().(*net.TCPAddr).Port), uint16(ln.Addr().(*net.TCPAddr).Port))
+		Lookup(c.LocalAddr().(*net.TCPAddr).AddrPort(), ln.Addr().(*net.TCPAddr).AddrPort())
 	}
 }

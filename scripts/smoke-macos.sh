@@ -24,8 +24,10 @@ if [ -z "$ready" ]; then
 	cat "$SLUICE_DIR/log"
 	exit 1
 fi
-"$bin" add site example.com | grep "sites:.*example.com"
+"$bin" add example.com | grep "sites:.*example.com"
 "$bin" mode include | grep "mode:.*include"
+"$bin" rules
+"$bin" doctor || true # there is no Tailscale
 "$bin" # a second launch opens the settings window
 sleep 6
 pgrep -f "MacOS/sluice settings" > /dev/null || { echo "no settings window"; exit 1; }

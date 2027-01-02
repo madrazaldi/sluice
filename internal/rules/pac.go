@@ -21,15 +21,41 @@ func (s *Set) PAC(proxyAddr string) []byte {
 	data, err := json.Marshal(map[string]any{
 		"proxy":   "PROXY " + proxyAddr,
 		"exclude": s.mode == Exclude,
+		"all":     s.all,
 		"apps":    len(s.apps) > 0,
 		"nets":    len(s.nets) > 0,
-		"both":    s.both,
-		"subs":    s.subs,
-		"exact":   s.exact,
-		"local":   localSuffixes,
+		"both":    pacSites(s.both),
+		"subs":    pacSites(s.subs),
+		"exact":   pacSites(s.exact),
+		"local":   s.local,
 	})
 	if err != nil {
-		panic(err) // only strings and bools; cannot fail
+		panic(err) // only strings, numbers and bools; cannot fail
 	}
 	return bytes.Replace(pacTemplate, []byte("/*DATA*/{}"), data, 1)
+}
+
+// What the PAC file knows about a site.
+const (
+	pacListed  = 1
+	pacExcept  = 2
+	pacUnknown = 3 // depends on the app
+)
+
+func (t *target) pac() int {
+	switch {
+	case len(t.apps) > 0:
+		return pacUnknown
+	case t.any.Except:
+		return pacExcept
+	}
+	return pacListed
+}
+
+func pacSites(m map[string]*target) map[string]int {
+	out := map[string]int{}
+	for name, t := range m {
+		out[name] = t.pac()
+	}
+	return out
 }

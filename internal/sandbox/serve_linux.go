@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,15 +18,13 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
-
-// DialFunc connects to an address on a program's behalf. It must refuse
-// addresses that programs in a sandbox should not reach.
-type DialFunc func(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error)
 
 const (
 	nicID       = 1
@@ -34,7 +33,7 @@ const (
 )
 
 // Serve accepts sandboxes on the unix socket path until ctx is done.
-func Serve(ctx context.Context, path string, dial DialFunc, logf func(string, ...any)) error {
+func Serve(ctx context.Context, path string, network func(Program) Network, logf func(string, ...any)) error {
 	os.Remove(path)
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
@@ -56,15 +55,15 @@ func Serve(ctx context.Context, path string, dial DialFunc, logf func(string, ..
 		go func() {
 			defer c.Close()
 			defer context.AfterFunc(ctx, func() { c.Close() })()
-			if err := serve(c, dial); err != nil {
+			if err := serve(c, network); err != nil {
 				logf("sandbox: %v", err)
 			}
 		}()
 	}
 }
 
-func serve(c *net.UnixConn, dial DialFunc) error {
-	tun, err := receiveFD(c)
+func serve(c *net.UnixConn, network func(Program) Network) error {
+	tun, p, err := receive(c)
 	if errors.Is(err, io.EOF) {
 		return nil // setup failed on the other side, which reports it
 	}
@@ -72,7 +71,7 @@ func serve(c *net.UnixConn, dial DialFunc) error {
 		return err
 	}
 	defer unix.Close(tun)
-	st, err := newStack(tun, dial)
+	st, err := newStack(tun, network(p))
 	if err != nil {
 		return err
 	}
@@ -84,26 +83,30 @@ func serve(c *net.UnixConn, dial DialFunc) error {
 	return nil
 }
 
-func receiveFD(c *net.UnixConn) (int, error) {
-	b, oob := make([]byte, 1), make([]byte, unix.CmsgSpace(4))
+func receive(c *net.UnixConn) (tun int, p Program, err error) {
+	b, oob := make([]byte, maxHello), make([]byte, unix.CmsgSpace(4))
 	n, oobn, _, _, err := c.ReadMsgUnix(b, oob)
 	if err != nil {
-		return 0, err
+		return 0, p, err
 	}
 	if n == 0 {
-		return 0, io.EOF
+		return 0, p, io.EOF
 	}
 	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil {
-		return 0, err
+		return 0, p, err
 	}
 	for _, m := range msgs {
 		if fds, err := unix.ParseUnixRights(&m); err == nil && len(fds) == 1 {
 			unix.CloseOnExec(fds[0])
-			return fds[0], nil
+			if err := json.Unmarshal(b[:n], &p); err != nil {
+				unix.Close(fds[0])
+				return 0, p, err
+			}
+			return fds[0], p, nil
 		}
 	}
-	return 0, errors.New("no descriptor received")
+	return 0, p, errors.New("no descriptor received")
 }
 
 func tcpipErr(what string, err tcpip.Error) error {
@@ -117,26 +120,31 @@ func tcpipErr(what string, err tcpip.Error) error {
 type netstack struct {
 	*stack.Stack
 	cancel context.CancelFunc
+	pings  *pinger
 }
 
 func (n *netstack) Close() {
 	n.cancel()
+	n.pings.close()
 	n.RemoveNIC(nicID)
 	n.Stack.Close()
 }
 
-func newStack(tun int, dial DialFunc) (*netstack, error) {
+func newStack(tun int, net Network) (*netstack, error) {
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
 	ctx, cancel := context.WithCancel(context.Background())
-	tf := tcp.NewForwarder(s, 0, 1024, func(r *tcp.ForwarderRequest) { forwardTCP(ctx, r, dial) })
+	tf := tcp.NewForwarder(s, 0, 1024, func(r *tcp.ForwarderRequest) { forwardTCP(ctx, r, net.Dial) })
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tf.HandlePacket)
-	uf := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool { return forwardUDP(ctx, r, dial) })
+	uf := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool { return forwardUDP(ctx, r, net.Dial) })
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, uf.HandlePacket)
+	pings := &pinger{ctx: ctx, tun: tun, ping: net.Ping, busy: make(chan struct{}, 32)}
+	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, pings.handle)
+	s.SetTransportProtocolHandler(icmp.ProtocolNumber6, pings.handle)
 	ep, err := fdbased.New(&fdbased.Options{FDs: []int{tun}, MTU: tunMTU})
 	if err != nil {
 		cancel()
@@ -150,8 +158,11 @@ func newStack(tun int, dial DialFunc) (*netstack, error) {
 	// Accept packets for, and answer from, any address.
 	s.SetPromiscuousMode(nicID, true)
 	s.SetSpoofing(nicID, true)
-	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
-	return &netstack{s, cancel}, nil
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: nicID},
+		{Destination: header.IPv6EmptySubnet, NIC: nicID},
+	})
+	return &netstack{s, cancel, pings}, nil
 }
 
 func destination(id stack.TransportEndpointID) netip.AddrPort {

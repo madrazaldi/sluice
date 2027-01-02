@@ -27,7 +27,7 @@ func TestMain(m *testing.M) {
 		os.Exit(111)
 	}
 	if len(os.Args) > 2 && os.Args[1] == "run" {
-		code, err := Run(os.Args[2], os.Args[3:])
+		code, err := Run(os.Args[2], os.Args[3:], os.Getenv("FOLLOW") != "")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -103,7 +103,17 @@ func TestSandbox(t *testing.T) {
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Serve(ctx, dir+"/"+SocketName, f.dial, t.Logf)
+	ping := func(_ context.Context, ip netip.Addr, _ bool, _, _ uint16, _ []byte) error {
+		if ip.IsPrivate() {
+			return errors.New("private")
+		}
+		return nil
+	}
+	programs := make(chan Program, 20)
+	go Serve(ctx, dir+"/"+SocketName, func(p Program) Network {
+		programs <- p
+		return Network{f.dial, ping}
+	}, t.Logf)
 	time.Sleep(100 * time.Millisecond)
 
 	run := func(args ...string) (string, error) {
@@ -131,6 +141,20 @@ func TestSandbox(t *testing.T) {
 	f.mu.Unlock()
 	if !strings.Contains(got, "udp 10.111.0.1:53") || !strings.Contains(got, "tcp 203.0.113.7:80") {
 		t.Errorf("destinations: %s", got)
+	}
+	if p := <-programs; p.Path != curl || p.FollowRules {
+		t.Errorf("program: %+v", p)
+	}
+	if out, err := run(curl, "-sS", "-m", "15", "http://[2001:db8::7]/"); err != nil || len(out) != 3<<20 {
+		t.Errorf("IPv6: %d bytes, %v", len(out), err)
+	}
+	// Only hosts that really answer a ping may seem to.
+	if _, err := exec.LookPath("ping"); err == nil {
+		for host, want := range map[string]bool{"203.0.113.7": true, "192.168.0.1": false, "2001:db8::7": true, "fd00::1": false} {
+			if out, err := run("ping", "-c", "1", "-W", "1", host); (err == nil) != want {
+				t.Errorf("ping %s: %v: %s", host, err, out)
+			}
+		}
 	}
 	// The host's loopback and refused destinations are out of reach.
 	if out, err := run(curl, "-sS", "-m", "5", web.URL); err == nil {

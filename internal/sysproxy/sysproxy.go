@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,6 +31,9 @@ const (
 	savedURL = "saved"
 	// restoring is set in a backup once its restoration has begun.
 	restoring = "restoring"
+	// engaging is set in a backup before our URL is written. It stays, because
+	// it only matters while the URL is stored but not active.
+	engaging = "engaging"
 )
 
 // backend reads and writes one kind of proxy settings. A target is a place that
@@ -58,13 +63,13 @@ func New(path, marker string) *Manager {
 
 func (m *Manager) owns(s settings) bool { return strings.Contains(s["url"], m.marker) }
 
-// interrupted reports whether cur is what a restoration of backup leaves behind
-// if it fails halfway, rather than a change made by someone else.
+// interrupted reports whether cur is what Engage, or a restoration of backup,
+// leaves behind if it fails halfway, rather than a change made by someone else.
 func (m *Manager) interrupted(cur, backup settings) bool {
-	if backup[restoring] == "" {
+	if backup[restoring] == "" && backup[engaging] == "" {
 		return false
 	}
-	if backup[savedURL] != "" && cur["url"] == backup[savedURL] {
+	if backup[restoring] != "" && backup[savedURL] != "" && cur["url"] == backup[savedURL] {
 		return true // active, but not switched off again
 	}
 	// Everything is back, except that our URL is still stored somewhere.
@@ -109,29 +114,43 @@ func (m *Manager) save(b map[string]settings) error {
 	return config.WriteFile(m.path, j)
 }
 
+// Target is a place with its own proxy settings, like a network service, and why
+// they could not be changed, if so.
+type Target struct {
+	Name  string `json:"name"`
+	Error string `json:"error,omitempty"`
+}
+
 // Engage makes url the system's PAC file on every target that does not use it
-// yet. It succeeds if at least one target uses it afterwards.
-func (m *Manager) Engage(url string) error {
+// yet. It succeeds if at least one target uses it afterwards; the others are
+// reported in the result.
+func (m *Manager) Engage(url string) ([]Target, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	backup, err := m.load()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	targets, err := m.b.targets()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ok := false
 	var errs []error
+	var report []Target
+	failed := func(t string, err error) {
+		errs = append(errs, err)
+		report = append(report, Target{t, err.Error()})
+	}
 	for _, t := range targets {
 		cur, err := m.b.read(t)
 		if err != nil {
-			errs = append(errs, err)
+			failed(t, err)
 			continue
 		}
 		if cur["url"] == url {
 			ok = true
+			report = append(report, Target{Name: t})
 			continue
 		}
 		if !m.owns(cur) {
@@ -140,23 +159,25 @@ func (m *Manager) Engage(url string) error {
 			} else {
 				backup[t] = cur
 			}
+			backup[t][engaging] = "yes"
 			if err := m.save(backup); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if err := m.b.apply(t, url); err != nil {
-			errs = append(errs, err)
+			failed(t, err)
 			continue
 		}
 		ok = true
+		report = append(report, Target{Name: t})
 	}
 	if ok {
-		return nil
+		return report, nil
 	}
 	if len(targets) == 0 {
-		return errors.New("no supported system proxy settings found")
+		return nil, errors.New("no supported system proxy settings found")
 	}
-	return errors.Join(errs...)
+	return report, errors.Join(errs...)
 }
 
 // Restore puts back the settings saved by Engage, in this process or an earlier
@@ -197,6 +218,21 @@ func (m *Manager) Restore() error {
 	// What is left failed, or belongs to a target that is not available now,
 	// such as a disabled network service.
 	return errors.Join(append(errs, m.save(backup))...)
+}
+
+// Left returns the targets that still wait for Restore, because they were not
+// available.
+func (m *Manager) Left() ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, err := m.load()
+	return slices.Sorted(maps.Keys(b)), err
+}
+
+// Supported returns the names of the settings that can be changed here.
+func Supported() []string {
+	t, _ := platformBackend().targets()
+	return t
 }
 
 // run executes a command; tests replace it.

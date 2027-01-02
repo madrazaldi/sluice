@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=sluice
+Comment=Split tunneling for Tailscale exit nodes
+Exec=sluice
+Icon=sluice
+Categories=Network;
+Keywords=vpn;tailscale;mullvad;split;tunnel;

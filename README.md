@@ -19,45 +19,57 @@ Mullvad device slot of its own.
 Each mode has its own list, so switching never turns a list into its opposite. Your LAN and your
 tailnet are not affected by either.
 
-## Getting started
+![The overview: both connections with their public addresses, and where a site would go](docs/overview.png)
 
-You need Go (the version in `go.mod`) and the Tailscale app.
+## Installing
 
-**macOS** (also needs the Xcode command line tools):
+Download a package from the [releases](https://github.com/madrazaldi/sluice/releases), or build it.
+You also need the Tailscale app.
 
-```sh
-make app
-open dist/sluice.app        # or move it to /Applications first
-```
+| | |
+|---|---|
+| macOS | `brew tap madrazaldi/sluice https://github.com/madrazaldi/sluice`, then `brew install --cask sluice`; or unzip `sluice-macos.zip` |
+| Debian, Ubuntu | `sudo apt install ./sluice-VERSION-linux-amd64.deb` |
+| Fedora | `sudo dnf install ./sluice-VERSION-linux-amd64.rpm` |
+| Arch | `makepkg -si` in `packaging/aur` |
+| From source | `make app` on macOS, `make install-linux` on Linux. Needs Go (the version in `go.mod`), and the Xcode command line tools on macOS |
 
-**Linux**:
+Releases that are not notarized by Apple are blocked at first: open the app once, then allow it in System
+Settings → Privacy & Security. GNOME needs the AppIndicator extension to show tray icons.
 
-```sh
-make install-linux          # ~/.local/bin/sluice and a launcher entry
-sluice
-```
-
-GNOME needs the AppIndicator extension to show tray icons.
-
-Then turn on an exit node in Tailscale, and choose "Edit apps and sites…" from sluice's icon. It starts
-in Exclude mode with an empty list, which changes nothing.
+Turn on an exit node in Tailscale, and choose "Open sluice…" from its icon. It starts in Exclude mode
+with an empty list, which changes nothing, not even the system proxy settings.
 
 Everything is also available from the command line; see `sluice help`.
 
-### Rules
+## Rules
 
-| Site rule | Matches |
+| Rule | Matches |
 |---|---|
 | `example.com` or `www.example.com` | the domain and its subdomains |
 | `*.example.com` | subdomains only |
 | `=example.com` | exactly this name |
 | `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32` | connections made to an IP address |
+| `@firefox`, `@/usr/bin/curl`, `@/Applications/Firefox.app` | an app |
+| `example.com @firefox` | the site, but only in that app |
+| `!mail.example.com`, `!@firefox` | an exception: treated as not listed |
+
+If several rules match a connection, the one for the **most specific site** decides. For the same site,
+a rule that names the app goes first, then exceptions. Rules for a whole app decide only if no site rule
+does. The window and `sluice test --app firefox example.com` tell which rule decides, and why.
 
 IP rules apply when a program connects to an address. They are not compared with the addresses that
 a domain resolves to.
 
-An app rule is the path of a program or `.app` bundle, or just a name like `firefox`. A `.app`
-includes its helper processes. Pick from the running programs in the settings window, or type it.
+An app is the path of a program or `.app` bundle, or just a name like `firefox`. A `.app` includes its
+helper processes. Flatpak and Snap apps are recognized by their names.
+
+Rules can be switched off, have notes, and form groups that are switched together. There are ready-made
+groups for services that load from several domains (`sluice preset`).
+
+**Profiles** are separate sets of rules, for example for work and travel. A network can activate one when
+you join it. You can also choose to split only on networks that you trust; anywhere else, everything uses
+the exit node.
 
 ## What works for which apps
 
@@ -65,23 +77,50 @@ includes its helper processes. Pick from the running programs in the settings wi
 |---|---|---|
 | Apps that follow the system proxy settings (browsers, most desktop apps) | site and app rules | site and app rules |
 | Apps with their own proxy setting | point them at `127.0.0.1:19840` | same |
-| Everything else, including UDP | always the exit node | the exit node, or `sluice run -- app` to go around it |
+| Everything else, including UDP | always the exit node | in Exclude mode, app rules with the helper; otherwise the exit node, or `sluice run -- app` to go around it |
 
-So in **Include** mode, apps that ignore the system proxy settings use the exit node although they are
-not listed.
+So without the helper, in **Include** mode, apps that ignore the system proxy settings use the exit node
+although they are not listed. In Exclude mode, sluice warns about listed apps that do.
+
+**The helper** (Linux, optional) lets app and IP rules cover all traffic of a program, also if it runs
+already: `sudo sluice helper install`. It is a small service that runs as root. It puts the listed
+programs into control groups and marks their packets with nftables the way Tailscale marks its own. It
+needs the `nft` command, systemd and Tailscale's default (kernel) networking.
+
+The helper does not see the names of sites, and it notices a new program only after a moment. So that
+nothing leaves the exit node by mistake, it does not act
+
+- in Exclude mode, while there is an exception for a site, like `!bank.com`, or apps are listed and there
+  is an exception for an app, like `!@firefox`;
+- in Include mode, while an app or a site is listed by name. Only IP rules work with it there.
+
+The settings and `sluice doctor` say so then. When sluice stops, for whatever reason, the helper undoes
+everything.
 
 **`sluice run -- COMMAND`** starts a program that goes around the exit node, whatever the rules.
+With `--follow-rules`, your rules apply to it instead.
 
 - On Linux this covers all its traffic, through a network namespace of its own. No root is needed, but
-  the system must allow unprivileged user namespaces; Ubuntu 24.04 and later restrict them with
-  AppArmor. An app that hands over to an already running instance, as browsers do, must be closed
-  first. Inside, there is no tailnet, host `localhost` or IPv6, and `sudo` does not work.
+  the system must allow unprivileged user namespaces. Ubuntu 24.04 and later restrict them with
+  AppArmor; the .deb package contains a profile that allows it for sluice. An app that hands over to an
+  already running instance, as browsers do, must be closed first. Inside, there is no host `localhost`,
+  the tailnet is only reachable with `--follow-rules`, and `sudo` does not work.
 - On macOS (and with `--proxy` on Linux) it sets `HTTPS_PROXY` and friends. Most command line tools
   honor them, but nothing forces a program to.
 
 **Why not every app on macOS?** Capturing another app's traffic takes a NetworkExtension
-(`NETransparentProxyProvider`). Apple only allows that in a system extension signed with an approved
-entitlement from a paid developer account, which a build-it-yourself app cannot have.
+(`NETransparentProxyProvider`). Outside of the App Store, Apple only allows that in a notarized system
+extension from a paid developer account, which a build-it-yourself app cannot have.
+
+**Why no Windows?** While an exit node is on, Tailscale's firewall there blocks everything that does not
+go through Tailscale, except for Tailscale itself and the local network. A socket tied to the network
+card, which is what sluice relies on, is blocked too. Getting around that would mean weakening
+Tailscale's firewall.
+
+**Other desktops.** sluice sets the system proxy through GSettings and, on KDE Plasma 5 and 6,
+`kioslaverc`. Elsewhere, for example with a tiling window manager or Xfce, start programs from an
+environment with `eval "$(sluice env)"`, or point them at `127.0.0.1:19840`. In such programs all
+connections come to sluice, which applies the rules.
 
 ## How it works
 
@@ -91,24 +130,33 @@ entitlement from a paid developer account, which a build-it-yourself app cannot 
                       └─► loopback proxy ┤
                           (rules + app)  └─► socket tied to Wi-Fi/Ethernet ──► internet
                                                   ▲
- sluice run ── TUN ── userspace netstack ─────────┘
+ sluice run ── TUN ── userspace netstack ─────────┤
+ helper ── marked packets ────────────────────────┘
 
  everything else ── system routes ─► Tailscale ══► exit node
 ```
 
 **Going around the exit node.** An exit node works through routes that lead everything into Tailscale's
 interface. A socket tied to the physical interface (`SO_BINDTODEVICE` on Linux, `IP_BOUND_IF` on macOS)
-ignores those routes, and any program may tie its own sockets. So sluice needs no root, and changes no
-routes, DNS or firewall rules.
+ignores those routes, and any program may tie its own sockets. So without the helper, sluice needs no
+root, and changes no routes, DNS or firewall rules.
 
 **Deciding.** While an exit node is on, the system's proxy settings point at a generated PAC file. It
 answers `DIRECT` for traffic that uses the exit node, which then never touches sluice. The rest goes to
 the local proxy. A PAC file cannot see which app is asking, so if the answer depends on that, the
 proxy decides by looking up the process behind the connection. If that fails, the exit node is used.
+Settings of yours are restored as soon as there is nothing to split.
 
 **DNS.** Names of sites that go around the exit node are looked up with your network's own DNS servers,
-so that you get nearby servers. All other names are resolved by the system, through Tailscale. Names
-and subnets that belong to your tailnet are left to Tailscale too.
+so that you get nearby servers; you can choose others, also with DNS over TLS. If they do not answer, the
+system is asked, which means the exit node's provider; sluice then says so, and you can forbid it. All
+other names are resolved by the system, through Tailscale. Names and subnets that belong to your tailnet
+are left to Tailscale too.
+
+**Seeing what happens.** The Activity page lists the latest connections that came to sluice, with the rule
+that decided, and can ask programs to send it all of them. This is kept in memory only. "Check now" and
+`sluice verify` ask 1.1.1.1 which public address each of the two ways has; nothing is sent there
+otherwise. Once a day, released versions ask GitHub for a newer one, unless you turn that off.
 
 **Following Tailscale.** sluice watches the client through its local API and only ever reads from it.
 
@@ -132,17 +180,18 @@ socket.
   the exit node. sluice detects it and shows the command that fixes it.
 - Other VPNs are not supported. Listed traffic goes around them as well.
 - Firefox must be set to "Use system proxy settings".
-- The system proxy is set through GSettings and, on KDE, `kioslaverc`. On other Linux desktops, set
-  the proxy by hand.
 - A `socks5://` client resolves names itself, so domain rules do not match. Use `socks5h://`.
 
 ## Files
 
 Everything lives in `~/Library/Application Support/sluice` (macOS) or `~/.config/sluice` (Linux), or
-in `$SLUICE_DIR`. It is readable only by you. `config.json` has two settings that are not in the
-window: `manage_system_proxy` and `proxy_port`.
+in `$SLUICE_DIR`, including the log. It is readable only by you.
 
-To remove sluice, quit it and delete that directory.
+`sluice doctor` looks for common problems. If sluice was killed and the system proxy settings are still
+changed, start it again or run `sluice restore`.
+
+To remove sluice, run `sluice uninstall --purge`, and `sudo sluice helper uninstall` if you installed the
+helper. Then delete the program.
 
 ## Development
 
@@ -159,10 +208,17 @@ make cross   # all platforms, without cgo; macOS builds then lack the menu bar i
 | `internal/proxy` | HTTP and SOCKS5 proxy |
 | `internal/proc` | which program owns a connection |
 | `internal/sandbox` | `sluice run` on Linux |
+| `internal/helper` | the root helper on Linux |
 | `internal/sysproxy` | system proxy settings, with backup and restore |
 | `internal/app`, `internal/ipc` | the main process and its socket |
 | `internal/tray`, `internal/gui` | menu and settings window |
 
 `SLUICE_GUI_PNG=dir go test ./internal/gui` renders the settings window to images without opening it.
 `SLUICE_TEST_LIVE_BYPASS=1 go test ./internal/bypass` uses the real network.
+Pushing a tag like `v1.2.3` builds and publishes a release. `.github/workflows/release.yml` lists the
+secrets that make it sign and notarize the macOS app.
 Set `SLUICE_DIR` to try things without touching your real configuration.
+
+## License
+
+[MIT](LICENSE)

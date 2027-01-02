@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sluice: split tunneling for Tailscale exit nodes</title>
+<meta name="description" content="Choose which sites and apps use your Tailscale exit node, and which use your normal connection. For macOS and Linux.">
+<style>
+  :root { --bg: #f4f6f7; --panel: #fff; --text: #17202a; --muted: #566370; --line: #d8dee3; --accent: #0d7a6e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0f1418; --panel: #171e24; --text: #e7edf1; --muted: #9aa8b4; --line: #2a343d; --accent: #2dd4bf; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.6 system-ui, sans-serif; }
+  main { max-width: 60rem; margin: 0 auto; padding: 4rem 1.25rem; }
+  h1 { font-size: clamp(2rem, 6vw, 3.25rem); line-height: 1.1; letter-spacing: -.02em; margin: 0 0 1rem; max-width: 18ch; text-wrap: balance; }
+  h2 { font-size: 1.4rem; margin: 3.5rem 0 .5rem; }
+  p, li { max-width: 65ch; }
+  .lead { font-size: 1.2rem; color: var(--muted); }
+  a { color: var(--accent); }
+  .button { display: inline-block; background: var(--accent); color: var(--bg); padding: .6rem 1.1rem; border-radius: .5rem; text-decoration: none; font-weight: 600; margin: .5rem 1rem .5rem 0; }
+  img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: .75rem; margin-top: 1.5rem; display: block; }
+  .modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem; }
+  .modes div { background: var(--panel); border: 1px solid var(--line); border-radius: .75rem; padding: 1rem 1.25rem; }
+  .modes p { margin: .25rem 0 0; color: var(--muted); }
+  code { font: .9em ui-monospace, monospace; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; overflow-x: auto; }
+  footer { margin-top: 4rem; color: var(--muted); font-size: .9rem; }
+</style>
+<main>
+  <h1>Not everything belongs in the tunnel</h1>
+  <p class="lead">With a Tailscale exit node on, all of your traffic goes through it. sluice lets you choose which
+    sites and apps do, and which keep using your normal connection. It works with Mullvad exit nodes too.</p>
+  <p><a class="button" href="https://github.com/madrazaldi/sluice/releases">Download</a>
+    <a href="https://github.com/madrazaldi/sluice">Source and documentation</a></p>
+  <picture>
+    <source srcset="overview-dark.png" media="(prefers-color-scheme: dark)">
+    <img src="overview.png" width="1720" height="1440" alt="The overview page of sluice, with the public addresses of the exit node and the normal connection">
+  </picture>
+
+  <h2>Two modes</h2>
+  <div class="modes">
+    <div><strong>Exclude</strong><p>Everything uses the exit node, except what you list. For the bank or the streaming service that rejects VPNs.</p></div>
+    <div><strong>Include</strong><p>Only what you list uses the exit node. For the one site that needs to see another country.</p></div>
+  </div>
+
+  <h2>Rules for sites, apps, or both</h2>
+  <p>List a domain, an address range, an app, or a site in one app, and make exceptions. Ready-made groups cover
+    services that load from many domains.</p>
+  <img src="rules.png" width="1720" height="2000" loading="lazy" alt="The rules page with sites, apps, an exception and a group">
+
+  <h2>See where your traffic goes</h2>
+  <p>The activity page shows each connection, the rule that decided, and how much was sent. Nothing leaves your
+    computer, and nothing is written to disk.</p>
+  <img src="activity.png" width="1720" height="1440" loading="lazy" alt="The activity page with recent connections">
+
+  <h2>It stays out of the way</h2>
+  <ul>
+    <li>You keep using Tailscale to connect and to pick the exit node. sluice only reads its state.</li>
+    <li>It is not a device in your tailnet, and needs no account.</li>
+    <li>It changes no routes, DNS or firewall rules, and needs no root. Only the optional helper on Linux, which covers apps that ignore the proxy settings, runs as root and adds packet rules while it is in use.</li>
+    <li>If something fails, traffic stays on the exit node.</li>
+  </ul>
+
+  <h2>Install</h2>
+  <p>macOS:</p>
+  <pre><code>brew tap madrazaldi/sluice https://github.com/madrazaldi/sluice
+brew install --cask sluice</code></pre>
+  <p>Linux: packages for Debian, Ubuntu and Fedora are on the
+    <a href="https://github.com/madrazaldi/sluice/releases">releases page</a>, and a PKGBUILD for Arch is in the repository.</p>
+
+  <footer>Not affiliated with Tailscale or Mullvad. MIT license.</footer>
+</main>
+</html>

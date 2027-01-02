@@ -32,7 +32,7 @@ func TestGNOMEInterruptedRestore(t *testing.T) {
 			}
 			t.Setenv("XDG_CURRENT_DESKTOP", "GNOME")
 			m := New(filepath.Join(t.TempDir(), "backup"), marker)
-			if err := m.Engage(prefix + "1"); err != nil {
+			if _, err := m.Engage(prefix + "1"); err != nil {
 				t.Fatal(err)
 			}
 			fail = broken
@@ -55,5 +55,38 @@ func TestGNOMEInterruptedRestore(t *testing.T) {
 				t.Errorf("%s, %s: backup not removed", mode, broken)
 			}
 		}
+	}
+}
+
+func TestPlasma5(t *testing.T) {
+	oldRun, oldLook := run, lookPath
+	defer func() { run, lookPath = oldRun, oldLook }()
+	lookPath = func(name string) (string, error) {
+		if name == "kwriteconfig5" || name == "kreadconfig5" {
+			return "/usr/bin/" + name, nil
+		}
+		return "", errors.New("not installed")
+	}
+	values := map[string]string{}
+	run = func(name string, args ...string) (string, error) {
+		switch name {
+		case "kreadconfig5":
+			return values[args[5]], nil
+		case "kwriteconfig5":
+			if values[args[5]] = args[6]; args[6] == "--delete" {
+				delete(values, args[5])
+			}
+		case "gsettings":
+			return "", errors.New("not installed")
+		}
+		return "", nil
+	}
+	t.Setenv("XDG_CURRENT_DESKTOP", "KDE")
+	m := New(filepath.Join(t.TempDir(), "backup"), marker)
+	if _, err := m.Engage(prefix + "1"); err != nil || values["ProxyType"] != kdePAC {
+		t.Fatalf("%v, %v", values, err)
+	}
+	if err := m.Restore(); err != nil || len(values) != 0 {
+		t.Errorf("left %v, %v", values, err)
 	}
 }

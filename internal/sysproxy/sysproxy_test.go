@@ -48,7 +48,7 @@ func newFake(t *testing.T) (*Manager, *fake) {
 func TestEngageRestore(t *testing.T) {
 	m, f := newFake(t)
 	for _, u := range []string{prefix + "1", prefix + "2"} { // a rule change must not overwrite the backup
-		if err := m.Engage(u); err != nil {
+		if _, err := m.Engage(u); err != nil {
 			t.Fatal(err)
 		}
 		if f.s["a"]["url"] != u || f.s["b"]["url"] != u {
@@ -83,12 +83,20 @@ func TestRestoreKeepsForeignChanges(t *testing.T) {
 func TestPartialFailure(t *testing.T) {
 	m, f := newFake(t)
 	f.fail = map[string]bool{"a": true}
-	if err := m.Engage(prefix + "1"); err != nil {
+	report, err := m.Engage(prefix + "1")
+	if err != nil {
 		t.Errorf("one working target is enough: %v", err)
+	}
+	failed := map[string]bool{}
+	for _, x := range report {
+		failed[x.Name] = x.Error != ""
+	}
+	if len(report) != 2 || len(failed) != 2 || !failed["a"] || failed["b"] {
+		t.Errorf("report: %+v", report)
 	}
 	f.fail["b"] = true
 	f.s["b"] = settings{"url": ""}
-	if err := m.Engage(prefix + "1"); err == nil {
+	if _, err := m.Engage(prefix + "1"); err == nil {
 		t.Error("want error when nothing could be set")
 	}
 }
@@ -98,7 +106,7 @@ func TestRecognizesOtherPort(t *testing.T) {
 	m, f := newFake(t)
 	m.Engage(prefix + "1")
 	m = &Manager{marker: marker, path: m.path, b: f}
-	if err := m.Engage("http://127.0.0.1:2" + marker + "1"); err != nil {
+	if _, err := m.Engage("http://127.0.0.1:2" + marker + "1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Restore(); err != nil || f.s["b"]["url"] != "http://corp/pac" {
@@ -113,6 +121,9 @@ func TestKeepsBackupOfMissingTarget(t *testing.T) {
 	delete(f.s, "b")
 	if err := m.Restore(); err != nil {
 		t.Fatal(err)
+	}
+	if left, err := m.Left(); err != nil || len(left) != 1 || left[0] != "b" {
+		t.Errorf("left: %v, %v", left, err)
 	}
 	f.s["b"] = hidden
 	if err := m.Restore(); err != nil || f.s["b"]["url"] != "http://corp/pac" {
@@ -159,6 +170,43 @@ func TestInterruptedRestore(t *testing.T) {
 	}
 }
 
+// stored fails after the first of two steps, like GNOME and KDE when our URL is
+// stored, but not active yet.
+type stored struct {
+	*fake
+	broken bool
+}
+
+func (h *stored) apply(t, url string) error {
+	if h.broken {
+		h.s[t]["script"] = url
+		return errors.New("interrupted")
+	}
+	h.s[t] = settings{"url": url, "script": url, "type": "2"}
+	return nil
+}
+
+func TestInterruptedEngage(t *testing.T) {
+	original := settings{"url": "", "script": "http://corp/pac", "type": "0"}
+	for name, between := range map[string]func(*Manager){
+		"restore": func(*Manager) {},
+		"retry":   func(m *Manager) { m.Engage(prefix + "2") },
+	} {
+		for _, fixed := range []bool{false, true} {
+			h := &stored{&fake{s: map[string]settings{"a": maps.Clone(original)}}, true}
+			m := &Manager{marker: marker, path: filepath.Join(t.TempDir(), "backup"), b: h}
+			if _, err := m.Engage(prefix + "1"); err == nil {
+				t.Fatal("want an error")
+			}
+			h.broken = !fixed
+			between(m)
+			if err := m.Restore(); err != nil || h.s["a"]["script"] != "http://corp/pac" || h.s["a"]["type"] != "0" {
+				t.Errorf("%s (fixed: %v): got %v, %v; want %v", name, fixed, h.s["a"], err, original)
+			}
+		}
+	}
+}
+
 // TestLive changes the real settings of the current session and puts them back.
 // Run it only in a throwaway environment.
 func TestLive(t *testing.T) {
@@ -176,7 +224,7 @@ func TestLive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := m.Engage(prefix + "x.pac"); err != nil {
+	if _, err := m.Engage(prefix + "x.pac"); err != nil {
 		t.Fatal(err)
 	}
 	for _, x := range targets {

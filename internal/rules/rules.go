@@ -1,8 +1,13 @@
 // Package rules decides which traffic goes around Tailscale's exit node.
 //
-// A [List] names sites (domains and IP ranges) and apps. In [Include] mode only
-// traffic matching the list uses the exit node; in [Exclude] mode everything
-// except matching traffic does. The list means the same thing in both modes.
+// A [List] names sites (domains and IP ranges), apps, and sites in a particular
+// app. In [Include] mode only traffic matching the list uses the exit node; in
+// [Exclude] mode everything except matching traffic does. The list means the
+// same thing in both modes. Exceptions take something out of the list again.
+//
+// If several rules match a connection, the one for the most specific site
+// decides. For the same site, a rule that also names the app goes first. Rules
+// for a whole app decide only if no site rule does.
 //
 // The same rule set is evaluated in two places: in Go, by the local proxy, and
 // in JavaScript, by the generated PAC file that browsers run. [Set.Decide] is
@@ -35,40 +40,36 @@ const (
 // Valid reports whether m is a known mode.
 func (m Mode) Valid() bool { return m == Include || m == Exclude }
 
-// List is the user's selection of sites and apps.
-type List struct {
-	Sites []string `json:"sites"` // see [NormalizeSite]
-	Apps  []string `json:"apps"`  // see [NormalizeApp]
-}
-
 // App identifies the program behind a connection.
 type App struct {
 	// Paths are executables that can claim the connection: the process itself
-	// and, on macOS, the app responsible for it. Empty means unidentified.
+	// and the app responsible for it, which may be just a name. Empty means
+	// unidentified.
 	Paths []string
+	// Name is how a rule should name the program, if not by Paths[0].
+	Name string
+}
+
+// Title returns the best app rule for the program.
+func (a App) Title() string {
+	if a.Name == "" && len(a.Paths) > 0 {
+		return a.Paths[0]
+	}
+	return a.Name
 }
 
 // Decision is the outcome for one connection.
 type Decision struct {
 	// Bypass means around the exit node. Otherwise the system decides, which
 	// means the exit node for everything on the internet.
-	Bypass bool
-	Reason string // short, human readable
+	Bypass bool   `json:"bypass"`
+	Reason string `json:"reason"`         // short, human readable
+	Rule   *Rule  `json:"rule,omitempty"` // the rule that decided, if one did
 }
 
 // localSuffixes are names of the local network or the tailnet. Those are left to
 // the system in either mode.
 var localSuffixes = []string{"localhost", "local", "lan", "internal", "home.arpa", "ts.net"}
-
-// Set is an immutable, compiled rule set.
-type Set struct {
-	mode  Mode
-	both  map[string]bool // domain and its subdomains
-	subs  map[string]bool // subdomains only
-	exact map[string]bool // the domain only
-	nets  []netip.Prefix
-	apps  []string
-}
 
 // NormalizeSite validates a user-entered site and returns its canonical form:
 //
@@ -80,7 +81,9 @@ type Set struct {
 //
 // A pasted URL is reduced to its host. A leading "www." is dropped, because sites
 // load much of their content from other subdomains; "=www.example.com" keeps it.
-func NormalizeSite(in string) (string, error) {
+func NormalizeSite(in string) (string, error) { return normalizeSite(in, false) }
+
+func normalizeSite(in string, keepWWW bool) (string, error) {
 	s := strings.TrimSpace(in)
 	if s == "" {
 		return "", errors.New("empty rule")
@@ -119,7 +122,7 @@ func NormalizeSite(in string) (string, error) {
 		if prefix != "" {
 			return "", fmt.Errorf("%q: wildcards only work with domains", in)
 		}
-		return NormalizeSite(s)
+		return normalizeSite(s, keepWWW)
 	}
 	host, err := idna.Lookup.ToASCII(strings.TrimSuffix(s, "."))
 	if err != nil || host == "" {
@@ -136,7 +139,7 @@ func NormalizeSite(in string) (string, error) {
 	if prefix != "*." && !strings.Contains(host, ".") {
 		return "", fmt.Errorf("%q has no dot; to match a whole top-level domain use *.%s", in, host)
 	}
-	if rest, ok := strings.CutPrefix(host, "www."); ok && prefix == "" {
+	if rest, ok := strings.CutPrefix(host, "www."); ok && prefix == "" && !keepWWW {
 		// Not for names like www.co.uk, where the rest is not one site.
 		if _, err := publicsuffix.EffectiveTLDPlusOne(rest); err == nil {
 			host = rest
@@ -190,84 +193,6 @@ func Bundle(p string) string {
 	return ""
 }
 
-func (s *Set) matchApp(a App) (string, bool) {
-	for _, rule := range s.apps {
-		for _, p := range a.Paths {
-			if strings.HasPrefix(rule, "/") {
-				if p == rule || (strings.HasSuffix(rule, ".app") && strings.HasPrefix(p, rule+"/")) {
-					return path.Base(rule), true
-				}
-				continue
-			}
-			bundle := strings.TrimSuffix(path.Base(Bundle(p)), ".app")
-			if strings.EqualFold(path.Base(p), rule) || strings.EqualFold(bundle, strings.TrimSuffix(rule, ".app")) {
-				return rule, true
-			}
-		}
-	}
-	return "", false
-}
-
-// Compile builds a Set. Every rule must be valid.
-func Compile(mode Mode, list List) (*Set, error) {
-	if !mode.Valid() {
-		return nil, fmt.Errorf("unknown mode %q", mode)
-	}
-	s := &Set{mode: mode, both: map[string]bool{}, subs: map[string]bool{}, exact: map[string]bool{}}
-	for _, r := range list.Apps {
-		n, err := NormalizeApp(r)
-		if err != nil {
-			return nil, err
-		}
-		s.apps = append(s.apps, n)
-	}
-	for _, r := range list.Sites {
-		n, err := NormalizeSite(r)
-		if err != nil {
-			return nil, err
-		}
-		if net, ok := parseNet(n); ok {
-			s.nets = append(s.nets, net)
-			continue
-		}
-		switch {
-		case strings.HasPrefix(n, "*."):
-			s.subs[n[2:]] = true
-		case strings.HasPrefix(n, "="):
-			s.exact[n[1:]] = true
-		default:
-			s.both[n] = true
-		}
-	}
-	return s, nil
-}
-
-// Mode returns the mode the set was compiled with.
-func (s *Set) Mode() Mode { return s.mode }
-
-// match returns the rule that matches host, if any.
-func (s *Set) match(host string) (string, bool) {
-	if s.exact[host] {
-		return "=" + host, true
-	}
-	if s.both[host] {
-		return host, true
-	}
-	for rest := host; ; {
-		_, after, ok := strings.Cut(rest, ".")
-		if !ok {
-			return "", false
-		}
-		if s.both[after] {
-			return after, true
-		}
-		if s.subs[after] {
-			return "*." + after, true
-		}
-		rest = after
-	}
-}
-
 func hasSuffix(host string, suffixes []string) bool {
 	for _, x := range suffixes {
 		if host == x || strings.HasSuffix(host, "."+x) {
@@ -293,48 +218,6 @@ func CanonicalHost(host string) string {
 	return h
 }
 
-// Decide returns where a connection to host (a name or an IP literal) should
-// go. app is called only if the answer depends on who is connecting.
-func (s *Set) Decide(host string, app func() App) Decision {
-	h := CanonicalHost(host)
-	if ip, err := netip.ParseAddr(h); err == nil {
-		if !IsPublic(ip) {
-			return Decision{false, "local or tailnet address"}
-		}
-		for _, n := range s.nets {
-			if n.Contains(ip.Unmap()) {
-				return s.listed(n.String())
-			}
-		}
-		return s.decideApp(app)
-	}
-	if !strings.Contains(h, ".") || hasSuffix(h, localSuffixes) {
-		return Decision{false, "local or tailnet name"}
-	}
-	if rule, ok := s.match(h); ok {
-		return s.listed(rule)
-	}
-	return s.decideApp(app)
-}
-
-func (s *Set) listed(rule string) Decision {
-	return Decision{s.mode == Exclude, "listed: " + rule}
-}
-
-func (s *Set) decideApp(app func() App) Decision {
-	if len(s.apps) > 0 && app != nil {
-		a := app()
-		if rule, ok := s.matchApp(a); ok {
-			return s.listed(rule)
-		}
-		if len(a.Paths) == 0 {
-			// It might be one that must not bypass the exit node.
-			return Decision{false, "app could not be identified"}
-		}
-	}
-	return Decision{s.mode == Include, "not listed"}
-}
-
 var nonPublic = func() (out []netip.Prefix) {
 	for _, p := range []string{
 		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -357,3 +240,7 @@ func IsPublic(ip netip.Addr) bool {
 	}
 	return ip.IsValid()
 }
+
+// Network returns the address range that a normalized site rule names, if it
+// does.
+func Network(site string) (netip.Prefix, bool) { return parseNet(site) }

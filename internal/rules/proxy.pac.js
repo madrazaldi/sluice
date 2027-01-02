@@ -12,13 +12,17 @@ function suffix(h, list) {
   return false;
 }
 
-function matches(h) {
-  if (has(S.exact, h) || has(S.both, h)) return true;
+// find returns what is known about the most specific rule for h: 1 if it is
+// listed, 2 for an exception, 3 if that depends on the app, 0 without a rule.
+function find(h) {
+  if (has(S.exact, h)) return S.exact[h];
+  if (has(S.both, h)) return S.both[h];
   for (var i = h.indexOf("."); i >= 0; i = h.indexOf(".")) {
     h = h.substring(i + 1);
-    if (has(S.both, h) || has(S.subs, h)) return true;
+    if (has(S.subs, h)) return S.subs[h];
+    if (has(S.both, h)) return S.both[h];
   }
-  return false;
+  return 0;
 }
 
 function localV4(h) {
@@ -44,7 +48,10 @@ function FindProxyForURL(url, host) {
   var h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   var v6 = h.indexOf(":") >= 0, v4 = /^\d+\.\d+\.\d+\.\d+$/.test(h);
   if (v6 ? localV6(h) : v4 ? localV4(h) : h.indexOf(".") < 0 || suffix(h, S.local)) return "DIRECT";
-  var rest = !S.exclude || S.apps ? S.proxy : "DIRECT"; // not listed, or up to the proxy
-  if (v6 || v4) return S.nets ? S.proxy : rest;
-  return matches(h) ? (S.exclude ? S.proxy : "DIRECT") : rest;
+  if (S.all) return S.proxy;
+  var listed = S.exclude ? S.proxy : "DIRECT", unlisted = S.exclude ? "DIRECT" : S.proxy;
+  var found = v6 || v4 ? (S.nets ? 3 : 0) : find(h);
+  if (found === 1) return listed;
+  if (found === 2) return unlisted;
+  return found === 3 || S.apps ? S.proxy : unlisted;
 }

@@ -1,0 +1,35 @@
+# Maintainer: madrazaldi
+pkgname=sluice-git
+pkgver=0
+pkgrel=1
+pkgdesc="Split tunneling for Tailscale exit nodes"
+arch=(x86_64 aarch64)
+url="https://github.com/madrazaldi/sluice"
+license=(MIT)
+depends=(tailscale)
+makedepends=(go git)
+optdepends=("nftables: for the helper, which catches apps that ignore the proxy settings")
+provides=(sluice)
+conflicts=(sluice)
+source=("sluice::git+$url.git")
+sha256sums=(SKIP)
+
+pkgver() {
+	cd sluice
+	printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+	cd sluice
+	export CGO_ENABLED=0
+	make build VERSION="$pkgver"
+	go run ./scripts/icon dist/sluice.png
+}
+
+package() {
+	cd sluice
+	install -Dm755 dist/sluice "$pkgdir/usr/bin/sluice"
+	install -Dm644 packaging/sluice.desktop "$pkgdir/usr/share/applications/sluice.desktop"
+	install -Dm644 dist/sluice.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/sluice.png"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sluice-git/LICENSE"
+}

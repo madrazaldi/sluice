@@ -3,11 +3,13 @@ package bypass
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -83,23 +85,23 @@ func dnsServer(t *testing.T, queries *atomic.Int32) netip.AddrPort {
 
 func TestResolver(t *testing.T) {
 	var queries atomic.Int32
-	servers := []netip.AddrPort{dnsServer(t, &queries)}
+	servers := []server{{addr: dnsServer(t, &queries)}}
 	r := &resolver{dial: func(ctx context.Context, network string, a netip.AddrPort) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, a.String())
 	}}
-	ips, err := r.lookup(t.Context(), "example.com", servers)
+	ips, err := r.lookup(t.Context(), "example.com", servers, false)
 	if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.1" {
 		t.Fatalf("lookup: %v, %v", ips, err)
 	}
 	n := queries.Load()
-	if _, err := r.lookup(t.Context(), "example.com", servers); err != nil || queries.Load() != n {
+	if _, err := r.lookup(t.Context(), "example.com", servers, false); err != nil || queries.Load() != n {
 		t.Errorf("second lookup was not cached: %v", err)
 	}
 	r.flush()
-	if r.lookup(t.Context(), "example.com", servers); queries.Load() == n {
+	if r.lookup(t.Context(), "example.com", servers, false); queries.Load() == n {
 		t.Error("flush did not clear the cache")
 	}
-	if _, err := r.lookup(t.Context(), "missing.example", servers); err == nil || !strings.Contains(err.Error(), "no such host") {
+	if _, err := r.lookup(t.Context(), "missing.example", servers, false); err == nil || !strings.Contains(err.Error(), "no such host") {
 		t.Errorf("missing name: %v", err)
 	}
 }
@@ -186,7 +188,11 @@ func TestDialAddr(t *testing.T) {
 
 func TestNetworkChange(t *testing.T) {
 	changed := make(chan struct{}, 4)
-	d := New(nil, nil, func() { changed <- struct{}{} })
+	d := New(nil, nil, func(moved bool) {
+		if moved {
+			changed <- struct{}{}
+		}
+	})
 	cur, err := link{name: "a"}, error(nil)
 	d.find = func() (link, error) { return cur, err }
 	next := func() { d.checked = time.Time{}; d.link() }
@@ -265,7 +271,7 @@ func TestLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("interface %s, %d DNS servers, IPv6 %v", l.name, len(l.dns), l.ipv6)
+	t.Logf("interface %s, %d DNS servers, IPv6 %v, router known: %v", l.name, len(l.dns), l.ipv6, l.net.ID != "")
 	d := New(nil, nil, nil)
 	if err := d.Check(); err != nil {
 		t.Logf("check: %v", err)
@@ -279,7 +285,359 @@ func TestLive(t *testing.T) {
 	c.Close()
 	if len(l.dns) == 0 {
 		t.Error("no DNS servers found")
-	} else if _, err := d.res.lookup(ctx, "example.com", l.dns); err != nil {
+	} else if _, err := d.res.lookup(ctx, "example.com", d.dnsServers(l), l.ipv6); err != nil {
 		t.Errorf("asking them: %v", err)
+	}
+}
+
+// stubDNS answers A queries after a delay, and never AAAA queries.
+type stubDNS struct {
+	queries, aaaa atomic.Int32
+	delay         time.Duration
+	rcode         dnsmessage.RCode
+	dead          bool
+}
+
+func (s *stubDNS) dial(_ context.Context, network string, _ netip.AddrPort) (net.Conn, error) {
+	s.queries.Add(1)
+	if s.dead {
+		return nil, errors.New("unreachable")
+	}
+	return DNSConn(network, func(ctx context.Context, _ string, q []byte) ([]byte, error) {
+		var m dnsmessage.Message
+		if err := m.Unpack(q); err != nil {
+			return nil, err
+		}
+		if m.Questions[0].Type == dnsmessage.TypeAAAA {
+			s.aaaa.Add(1)
+			return nil, errors.New("dropped")
+		}
+		time.Sleep(s.delay)
+		m.Response, m.RCode = true, s.rcode
+		if s.rcode == dnsmessage.RCodeSuccess {
+			m.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 1}},
+			}}
+		}
+		return m.Pack()
+	}), nil
+}
+
+var anyServer = []server{{addr: netip.MustParseAddrPort("192.0.2.1:53")}}
+
+func TestLookupDoesNotWaitForAAAA(t *testing.T) {
+	stub := &stubDNS{}
+	r := &resolver{dial: stub.dial}
+	start := time.Now()
+	if ips, err := r.lookup(t.Context(), "a.com", anyServer, true); err != nil || len(ips) != 1 {
+		t.Fatalf("%v, %v", ips, err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("waited %v for a server that drops AAAA queries", took)
+	}
+	r.flush()
+	asked := stub.aaaa.Load()
+	if _, err := r.lookup(t.Context(), "a.com", anyServer, false); err != nil || stub.aaaa.Load() != asked {
+		t.Errorf("asked for IPv6 addresses without IPv6: %v", err)
+	}
+}
+
+func TestLookupsAreShared(t *testing.T) {
+	stub := &stubDNS{delay: 50 * time.Millisecond}
+	r := &resolver{dial: stub.dial}
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if _, err := r.lookup(t.Context(), "a.com", anyServer, false); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := stub.queries.Load(); n != 1 {
+		t.Errorf("20 simultaneous lookups sent %d queries", n)
+	}
+}
+
+func TestCacheEviction(t *testing.T) {
+	r := &resolver{}
+	for i := range maxCache {
+		expires := time.Now().Add(time.Hour)
+		if i%2 == 0 {
+			expires = time.Now().Add(-time.Hour)
+		}
+		r.store(0, fmt.Sprint(i), cached{expires: expires})
+	}
+	r.store(0, "new", cached{expires: time.Now().Add(time.Hour)})
+	if len(r.cache) != maxCache/2+1 {
+		t.Errorf("%d entries left; want those that have not expired", len(r.cache))
+	}
+	r.flush()
+	if r.store(0, "stale", cached{}); len(r.cache) != 0 {
+		t.Error("stored an answer from the previous network")
+	}
+}
+
+// Another router is another network, and an unknown one is never taken for the
+// last: its rules could apply to a network that the user does not trust.
+func TestRouter(t *testing.T) {
+	var moves atomic.Int32
+	d := tied(anyServer[0].addr)
+	d.OnChange = func(moved bool) {
+		if moved {
+			moves.Add(1)
+		}
+	}
+	for i, c := range []struct {
+		id    string
+		err   error
+		want  string
+		moves int32
+	}{
+		{"", nil, "", 0}, {"home", nil, "home", 0}, {"", nil, "", 0}, {"home", nil, "home", 0},
+		{"", errors.New("offline"), "", 0}, {"", nil, "", 0}, {"cafe", nil, "cafe", 1},
+	} {
+		d.find = func() (link, error) {
+			if c.err != nil {
+				return link{}, c.err
+			}
+			return link{name: "fake0", index: 1, net: Network{ID: c.id, Name: "same"}}, nil
+		}
+		d.refresh()
+		time.Sleep(10 * time.Millisecond)
+		if got := d.Network().ID; got != c.want || moves.Load() != c.moves {
+			t.Errorf("step %d: %q, moved %d times; want %+v", i, got, moves.Load(), c)
+		}
+	}
+}
+
+// Names that do not exist must not be asked again through the exit node. Dead
+// servers must be reported, and only replaced if the user allows it.
+func TestDNSFallback(t *testing.T) {
+	for _, c := range []struct {
+		stub     *stubDNS
+		fallback bool
+		fellBack bool
+	}{
+		{&stubDNS{rcode: dnsmessage.RCodeNameError}, true, false},
+		{&stubDNS{dead: true}, true, true},
+		{&stubDNS{dead: true}, false, false},
+	} {
+		d := tied(anyServer[0].addr)
+		d.res.dial = c.stub.dial
+		d.SetDNS(nil, c.fallback)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		_, err := d.lookup(ctx, "missing.invalid")
+		cancel()
+		if err == nil || d.DNSFellBack() != c.fellBack {
+			t.Errorf("%+v: fell back: %v, %v", c, d.DNSFellBack(), err)
+		}
+
+		// The same for programs started with "sluice run".
+		asked := false
+		d.system = func(context.Context, string, []byte) ([]byte, error) { asked = true; return []byte("x"), nil }
+		d.setFellBack(!c.fellBack)
+		q, _ := (&dnsmessage.Message{Questions: []dnsmessage.Question{{
+			Name: dnsmessage.MustNewName("missing.invalid."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+		}}}).Pack()
+		ctx, cancel = context.WithTimeout(t.Context(), 8*time.Second)
+		_, err = d.Exchange(ctx, "udp", q)
+		cancel()
+		failed := c.stub.dead && !c.fallback
+		if asked != c.fellBack || (err != nil) != failed || (!failed && d.DNSFellBack() != c.fellBack) {
+			t.Errorf("%+v: exchange asked the system: %v; fell back: %v, %v", c, asked, d.DNSFellBack(), err)
+		}
+	}
+}
+
+func TestSilentDNS(t *testing.T) {
+	d := tied(anyServer[0].addr)
+	d.res.dial = (&stubDNS{delay: time.Minute}).dial
+	d.SetDNS(nil, true)
+	d.system = func(ctx context.Context, _ string, _ []byte) ([]byte, error) { return []byte("x"), ctx.Err() }
+	q, _ := (&dnsmessage.Message{Questions: []dnsmessage.Question{{
+		Name: dnsmessage.MustNewName("a.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+	}}}).Pack()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := d.Exchange(ctx, "udp", q); err != nil || !d.DNSFellBack() {
+		t.Errorf("fell back: %v, %v", d.DNSFellBack(), err)
+	}
+
+	// Switching the fallback off also counts for queries that are on their way.
+	time.AfterFunc(100*time.Millisecond, func() { d.SetDNS(nil, false) })
+	d.system = func(context.Context, string, []byte) ([]byte, error) { t.Error("asked the system"); return nil, nil }
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := d.Exchange(ctx, "udp", q); err == nil {
+		t.Error("want an error")
+	}
+}
+
+func TestExchangeFailsOver(t *testing.T) {
+	stub := &stubDNS{}
+	first := netip.MustParseAddrPort("192.0.2.1:53")
+	r := &resolver{dial: func(ctx context.Context, network string, a netip.AddrPort) (net.Conn, error) {
+		if a == first {
+			return nil, errors.New("down")
+		}
+		return stub.dial(ctx, network, a)
+	}}
+	servers := []server{{addr: first}, {addr: netip.MustParseAddrPort("192.0.2.2:53")}}
+	if ips, err := r.lookup(t.Context(), "a.com", servers, false); err != nil || len(ips) != 1 {
+		t.Errorf("%v, %v", ips, err)
+	}
+}
+
+func TestRace(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3")}
+	var closed atomic.Int32
+	dial := func(ctx context.Context, ip netip.Addr) (net.Conn, error) {
+		switch ip {
+		case ips[0]: // a black hole
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case ips[1]:
+			return nil, errors.New("refused")
+		}
+		c, _ := net.Pipe()
+		return countClose{c, &closed}, nil
+	}
+	start := time.Now()
+	c, err := race(t.Context(), ips, 20*time.Millisecond, dial)
+	if err != nil || time.Since(start) > time.Second {
+		t.Fatalf("%v after %v", err, time.Since(start))
+	}
+	if closed.Load() != 0 {
+		t.Error("closed the winner")
+	}
+	c.Close()
+	if _, err := race(t.Context(), ips[1:2], time.Millisecond, dial); err == nil || err.Error() != "refused" {
+		t.Errorf("want the error of the only address, got %v", err)
+	}
+	// Giving up closes what connects too late.
+	ctx, cancel := context.WithCancel(t.Context())
+	closed.Store(0)
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	if _, err := race(ctx, ips[:2], time.Millisecond, func(ctx context.Context, ip netip.Addr) (net.Conn, error) {
+		<-ctx.Done()
+		if ip == ips[0] {
+			return nil, ctx.Err()
+		}
+		time.Sleep(50 * time.Millisecond)
+		c, _ := net.Pipe()
+		return countClose{c, &closed}, nil
+	}); err == nil {
+		t.Error("connected after giving up")
+	}
+	for range 100 {
+		if closed.Load() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if closed.Load() != 1 {
+		t.Error("a late connection stays open")
+	}
+	a, b := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")
+	if got := alternate([]netip.Addr{ips[0], ips[1], a, b}); !slices.Equal(got, []netip.Addr{ips[0], a, ips[1], b}) {
+		t.Errorf("order: %v", got)
+	}
+}
+
+type countClose struct {
+	net.Conn
+	n *atomic.Int32
+}
+
+func (c countClose) Close() error { c.n.Add(1); return c.Conn.Close() }
+
+// A program that hangs while the interface is checked must not hold up
+// connections.
+func TestLinkDoesNotBlock(t *testing.T) {
+	d := New(nil, nil, nil)
+	hang := make(chan struct{})
+	first := true
+	d.find = func() (link, error) {
+		if !first {
+			<-hang
+		}
+		first = false
+		return link{name: "a"}, nil
+	}
+	d.link()
+	d.checked = time.Now().Add(-10 * time.Second)
+	done := make(chan struct{})
+	go func() {
+		for range 5 {
+			if l, err := d.link(); err != nil || l.name != "a" {
+				t.Errorf("%+v, %v", l, err)
+			}
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("blocked")
+	}
+	close(hang)
+}
+
+func TestParseNetwork(t *testing.T) {
+	if got := parseSSID("<dictionary> {\n  BSSID : <redacted>\n  SSID : Home : 5G\n}"); got != "Home : 5G" {
+		t.Errorf("SSID: %q", got)
+	}
+	if got := parseRouteGet("   route to: default\n    gateway: 192.0.2.1\n  interface: en0\n"); got != "192.0.2.1" {
+		t.Errorf("gateway: %q", got)
+	}
+	if got := parseARP("? (192.0.2.1) at 0:1b:2c:3:4:5 on en0 ifscope [ethernet]\n"); got != "00:1b:2c:03:04:05" {
+		t.Errorf("address: %q", got)
+	}
+	if got := parseARP("? (192.0.2.1) at (incomplete) on en0\n"); got != "" {
+		t.Errorf("address: %q", got)
+	}
+}
+
+func BenchmarkLookup(b *testing.B) {
+	stub := &stubDNS{}
+	r := &resolver{dial: stub.dial}
+	b.Run("cached", func(b *testing.B) {
+		for b.Loop() {
+			r.lookup(b.Context(), "a.com", anyServer, false)
+		}
+	})
+	b.Run("uncached", func(b *testing.B) {
+		for b.Loop() {
+			r.flush()
+			r.lookup(b.Context(), "a.com", anyServer, false)
+		}
+	})
+}
+
+func BenchmarkDial(b *testing.B) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	d := New(nil, nil, nil)
+	d.find = func() (link, error) { return link{name: "fake0"}, nil }
+	for b.Loop() {
+		c, err := d.Dial(b.Context(), "tcp", ln.Addr().String())
+		if err != nil {
+			b.Fatal(err)
+		}
+		c.Close()
 	}
 }

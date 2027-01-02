@@ -44,6 +44,10 @@ type Status struct {
 	// OffersExit is set if this computer offers itself as an exit node.
 	// Tailscale does not let it use another one at the same time.
 	OffersExit bool `json:"offers_exit,omitempty"`
+
+	// NoLAN is set if the exit node cuts off the local network, because
+	// Tailscale was not told to allow it.
+	NoLAN bool `json:"no_lan,omitempty"`
 }
 
 // Place is a short name for where the traffic leaves.
@@ -93,6 +97,20 @@ func (w *Watcher) InternalName(host string) (bool, error) {
 		return false, w.namesErr
 	}
 	return slices.ContainsFunc(w.names, func(n string) bool { return host == n || strings.HasSuffix(host, "."+n) }), nil
+}
+
+// Names returns the domains that the tailnet's own DNS servers resolve, sorted.
+func (w *Watcher) Names() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.names)
+}
+
+// Routes returns the subnets that are reached through the tailnet.
+func (w *Watcher) Routes() []netip.Prefix {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.routes)
 }
 
 // InternalAddr reports whether ip belongs to a subnet behind a tailnet device.
@@ -192,7 +210,7 @@ func (w *Watcher) update(ctx context.Context) bool {
 		// where a rule or the exit node does not get in the way.
 	}
 	w.mu.Lock()
-	changed := w.status != next
+	changed := w.status != next || !slices.Equal(w.names, names) || !slices.Equal(w.routes, routes)
 	w.status, w.routes = next, routes
 	w.names, w.namesErr = names, namesErr
 	w.mu.Unlock()
@@ -217,7 +235,7 @@ func describe(st *ipnstate.Status, prefs *ipn.Prefs) Status {
 		s.Phase = NoExit
 		return s
 	}
-	s.Phase, s.Exit = Active, "exit node"
+	s.Phase, s.Exit, s.NoLAN = Active, "exit node", !prefs.ExitNodeAllowLANAccess
 	if st.ExitNodeStatus == nil { // not resolved yet
 		s.Offline = true
 		return s
@@ -252,6 +270,7 @@ func subnets(st *ipnstate.Status, prefs *ipn.Prefs) (out []netip.Prefix) {
 			}
 		}
 	}
+	slices.SortFunc(out, netip.Prefix.Compare)
 	return out
 }
 
@@ -261,5 +280,6 @@ func splitNames(c *tailcfg.DNSConfig) (out []string) {
 			out = append(out, name)
 		}
 	}
+	slices.Sort(out)
 	return out
 }
